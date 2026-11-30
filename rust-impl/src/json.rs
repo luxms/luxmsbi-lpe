@@ -1,5 +1,8 @@
 //! JSON methods use ordinary data, never the tagged transport representation.
-use crate::{runtime::EnvId, Error, EvalOptions, Result, Runtime, Value};
+use crate::{
+    runtime::{EnvId, RootGuard},
+    Error, EvalOptions, Result, Runtime, Value,
+};
 use futures::{future::LocalBoxFuture, FutureExt};
 use indexmap::IndexMap;
 use serde_json::Value as Json;
@@ -352,9 +355,17 @@ struct Serializer {
     gap: String,
     properties: Option<Vec<String>>,
     replacer: Value,
-    parents: Vec<(bool, usize)>,
     env: EnvId,
     options: EvalOptions,
+}
+
+struct SerializeFrame {
+    value: Value,
+    identity: (bool, usize),
+    keys: std::vec::IntoIter<String>,
+    count: usize,
+    child_start: Option<usize>,
+    _roots: RootGuard,
 }
 
 impl Serializer {
@@ -362,6 +373,53 @@ impl Serializer {
         rt.charge_intermediate(text.len())?;
         self.output.push_str(text);
         Ok(())
+    }
+    fn string(&mut self, rt: &Runtime, text: &str) -> Result<()> {
+        rt.charge_size(
+            text.len()
+                .checked_mul(6)
+                .and_then(|size| size.checked_add(2)),
+        )?;
+        self.append(rt, &quote(text)?)
+    }
+    fn keys(&self, rt: &Runtime, value: &Value) -> Result<Vec<String>> {
+        if matches!(value, Value::Array(_)) {
+            let length = rt.borrow_array(value)?.len();
+            rt.charge_items::<String>(length)?;
+            let mut keys = Vec::with_capacity(length);
+            for index in 0..length {
+                let mut buffer = itoa::Buffer::new();
+                let key = buffer.format(index);
+                rt.charge_intermediate(key.len())?;
+                keys.push(key.to_owned());
+            }
+            return Ok(keys);
+        }
+        if let Some(keys) = &self.properties {
+            rt.charge_items::<String>(keys.len())?;
+            for key in keys {
+                rt.charge_intermediate(key.len())?;
+            }
+            return Ok(keys.clone());
+        }
+        let values = rt.borrow_object(value)?;
+        // Reserve both the key snapshot and stable sorting scratch space before
+        // cloning. Values remain live reads, not part of this snapshot.
+        rt.charge_items::<String>(values.len())?;
+        rt.charge_items::<String>(values.len())?;
+        for key in values.keys() {
+            rt.charge_intermediate(key.len())?;
+        }
+        let mut keys: Vec<String> = values.keys().cloned().collect();
+        keys.sort_by_key(|key| {
+            key.parse::<u32>()
+                .ok()
+                .filter(|index| {
+                    *index != u32::MAX && itoa::Buffer::new().format(*index) == key.as_str()
+                })
+                .map_or((1, 0), |index| (0, index))
+        });
+        Ok(keys)
     }
     fn newline(&mut self, rt: &Runtime, depth: usize) -> Result<()> {
         if self.gap.is_empty() {
@@ -382,131 +440,144 @@ impl Serializer {
     fn value<'a>(
         &'a mut self,
         rt: &'a mut Runtime,
-        mut value: Value,
+        value: Value,
         key: String,
     ) -> LocalBoxFuture<'a, Result<bool>> {
         async move {
-            rt.tick()?;
-            if self.parents.len() >= 256 {
-                return Err(Error::new("RangeError", "JSON nesting limit exceeded"));
-            }
-            if matches!(value, Value::Object(_) | Value::Array(_)) || value.is_callable() {
-                let to_json = rt.get(&value, "toJSON");
-                if to_json.is_callable() {
-                    value = rt
-                        .call_json_callback(
-                            to_json,
-                            vec![Value::String(key.clone())],
-                            self.env,
-                            &self.options,
-                        )
-                        .await?;
+            let callback_roots = rt.roots(&Json::Null, self.env);
+            callback_roots.retain_task_value(&self.replacer);
+            let mut frames: Vec<SerializeFrame> = Vec::new();
+            let mut next = Some((value, key));
+            let mut emitted = true;
+            loop {
+                if let Some((mut value, key)) = next.take() {
+                    rt.tick()?;
+                    if frames.len() >= 256 {
+                        return Err(Error::new("RangeError", "JSON nesting limit exceeded"));
+                    }
+                    // Retain inputs and replacements across callbacks, including
+                    // callbacks that detach this value from its parent and collect.
+                    let roots = rt.roots(&Json::Null, self.env);
+                    roots.retain_task_value(&value);
+                    if matches!(value, Value::Object(_) | Value::Array(_)) || value.is_callable() {
+                        let to_json = rt.get(&value, "toJSON");
+                        if to_json.is_callable() {
+                            rt.charge_intermediate(key.len())?;
+                            value = rt
+                                .call_json_callback(
+                                    to_json,
+                                    vec![Value::String(key.clone())],
+                                    self.env,
+                                    &self.options,
+                                )
+                                .await?;
+                            roots.retain_task_value(&value);
+                        }
+                    } else if matches!(value, Value::Date(_)) {
+                        value = Value::String(rt.to_string(&value));
+                    }
+                    if self.replacer.is_callable() {
+                        value = rt
+                            .call_json_callback(
+                                self.replacer.clone(),
+                                vec![Value::String(key), value],
+                                self.env,
+                                &self.options,
+                            )
+                            .await?;
+                        roots.retain_task_value(&value);
+                    }
+                    emitted = true;
+                    match &value {
+                        Value::Undefined
+                        | Value::Builtin(_)
+                        | Value::Special(_)
+                        | Value::Function(_) => emitted = false,
+                        Value::Null => self.append(rt, "null")?,
+                        Value::Bool(value) => {
+                            self.append(rt, if *value { "true" } else { "false" })?
+                        }
+                        Value::Number(value) => {
+                            if value.is_finite() {
+                                self.append(rt, ryu_js::Buffer::new().format(*value))?;
+                            } else {
+                                self.append(rt, "null")?;
+                            }
+                        }
+                        Value::String(value) => self.string(rt, value)?,
+                        Value::Utf16(value) => {
+                            rt.charge_size(
+                                value
+                                    .len()
+                                    .checked_mul(6)
+                                    .and_then(|size| size.checked_add(2)),
+                            )?;
+                            self.append(rt, &crate::builtins::quote_units(value))?;
+                        }
+                        Value::Promise(_) => self.append(rt, "{}")?,
+                        Value::Stream(_) => {
+                            return Err(Error::new("TypeError", "Streams cannot be serialized"))
+                        }
+                        Value::Date(_) => self.string(rt, &rt.to_string(&value))?,
+                        Value::Array(id) | Value::Object(id) => {
+                            let identity = (matches!(value, Value::Array(_)), *id);
+                            if frames.iter().any(|frame| frame.identity == identity) {
+                                return Err(Error::new(
+                                    "TypeError",
+                                    "Converting circular structure to JSON",
+                                ));
+                            }
+                            self.append(rt, if identity.0 { "[" } else { "{" })?;
+                            let keys = self.keys(rt, &value)?;
+                            rt.charge_items::<SerializeFrame>(1)?;
+                            frames.reserve_exact(1);
+                            frames.push(SerializeFrame {
+                                value,
+                                identity,
+                                keys: keys.into_iter(),
+                                count: 0,
+                                child_start: None,
+                                _roots: roots,
+                            });
+                        }
+                    }
                 }
-            } else if matches!(value, Value::Date(_)) {
-                value = Value::String(rt.to_string(&value));
-            }
-            if self.replacer.is_callable() {
-                value = rt
-                    .call_json_callback(
-                        self.replacer.clone(),
-                        vec![Value::String(key), value],
-                        self.env,
-                        &self.options,
-                    )
-                    .await?;
-            }
-            let roots = rt.roots(&Json::Null, self.env);
-            roots.retain_task_value(&value);
-            match &value {
-                Value::Undefined | Value::Builtin(_) | Value::Special(_) | Value::Function(_) => {
-                    return Ok(false)
-                }
-                Value::Null => self.append(rt, "null")?,
-                Value::Bool(value) => self.append(rt, if *value { "true" } else { "false" })?,
-                Value::Number(value) => {
-                    if value.is_finite() {
-                        self.append(rt, ryu_js::Buffer::new().format(*value))?;
-                    } else {
+                let depth = frames.len();
+                let Some(frame) = frames.last_mut() else {
+                    return Ok(emitted);
+                };
+                // Finish the previous child before reading the next live value.
+                if let Some(start) = frame.child_start.take() {
+                    if emitted {
+                        frame.count += 1;
+                    } else if frame.identity.0 {
                         self.append(rt, "null")?;
-                    }
-                }
-                Value::String(value) => {
-                    rt.charge_size(
-                        value
-                            .len()
-                            .checked_mul(6)
-                            .and_then(|size| size.checked_add(2)),
-                    )?;
-                    self.append(rt, &quote(value)?)?;
-                }
-                Value::Utf16(value) => {
-                    rt.charge_size(
-                        value
-                            .len()
-                            .checked_mul(6)
-                            .and_then(|size| size.checked_add(2)),
-                    )?;
-                    self.append(rt, &crate::builtins::quote_units(value))?;
-                }
-                Value::Promise(_) => self.append(rt, "{}")?,
-                Value::Stream(_) => {
-                    return Err(Error::new("TypeError", "Streams cannot be serialized"))
-                }
-                Value::Date(_) => self.append(rt, &quote(&rt.to_string(&value))?)?,
-                Value::Array(id) | Value::Object(id) => {
-                    let identity = (matches!(value, Value::Array(_)), *id);
-                    if self.parents.contains(&identity) {
-                        return Err(Error::new(
-                            "TypeError",
-                            "Converting circular structure to JSON",
-                        ));
-                    }
-                    self.parents.push(identity);
-                    let depth = self.parents.len();
-                    self.append(rt, if identity.0 { "[" } else { "{" })?;
-                    let keys = if identity.0 {
-                        let length = rt.get(&value, "length");
-                        let Value::Number(length) = length else {
-                            unreachable!()
-                        };
-                        rt.charge_items::<String>(length as usize)?;
-                        (0..length as usize)
-                            .map(|index| index.to_string())
-                            .collect()
+                        frame.count += 1;
                     } else {
-                        self.properties
-                            .clone()
-                            .unwrap_or_else(|| ordered_keys(rt, &value))
-                    };
-                    let mut count = 0;
-                    for key in keys {
-                        let item = rt.get(&value, &key);
-                        let start = self.output.len();
-                        if count != 0 {
-                            self.append(rt, ",")?;
-                        }
-                        self.newline(rt, depth)?;
-                        if !identity.0 {
-                            self.append(rt, &quote(&key)?)?;
-                            self.append(rt, if self.gap.is_empty() { ":" } else { ": " })?;
-                        }
-                        if self.value(rt, item, key).await? {
-                            count += 1;
-                        } else if identity.0 {
-                            self.append(rt, "null")?;
-                            count += 1;
-                        } else {
-                            self.output.truncate(start);
-                        }
+                        self.output.truncate(start);
                     }
-                    if count != 0 {
+                }
+                if let Some(key) = frame.keys.next() {
+                    let item = rt.get(&frame.value, &key);
+                    frame.child_start = Some(self.output.len());
+                    if frame.count != 0 {
+                        self.append(rt, ",")?;
+                    }
+                    self.newline(rt, depth)?;
+                    if !frame.identity.0 {
+                        self.string(rt, &key)?;
+                        self.append(rt, if self.gap.is_empty() { ":" } else { ": " })?;
+                    }
+                    next = Some((item, key));
+                } else {
+                    if frame.count != 0 {
                         self.newline(rt, depth - 1)?;
                     }
-                    self.append(rt, if identity.0 { "]" } else { "}" })?;
-                    self.parents.pop();
+                    self.append(rt, if frame.identity.0 { "]" } else { "}" })?;
+                    frames.pop();
+                    emitted = true;
                 }
             }
-            Ok(true)
         }
         .boxed_local()
     }
@@ -703,7 +774,6 @@ pub(crate) async fn call(
         gap,
         properties,
         replacer,
-        parents: vec![],
         env,
         options: options.clone(),
     };
