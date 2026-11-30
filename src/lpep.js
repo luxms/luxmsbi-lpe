@@ -943,16 +943,28 @@ const make_parse = function (opt = {}) {
   });
 
   return function (source, opt) {
-    options = opt;
-    m_source = source;
-    m_tokens = tokenize(source, {squareBrackets});
-    m_token_nr = 0;
-    new_expression_scope("logical");
-    advance();
-    var s = statements();
-    // var s = expression(0);
-    advance("(end)");
-    return s;
+    const outer = m_expr_scope;
+    try {
+      options = opt;
+      m_source = source;
+      m_tokens = tokenize(source, {squareBrackets});
+      m_token_nr = 0;
+      new_expression_scope("logical");
+      advance();
+      var s = statements();
+      // var s = expression(0);
+      advance("(end)");
+      return s;
+    } finally {
+      // One parser serves every parse with its options for the life of the process (parserFabric): a parse,
+      // finished or failed (including tokenizer errors), leaves neither its expression scope nor its text,
+      // tokens, or caller options behind.
+      m_expr_scope = outer;
+      options = undefined;
+      m_source = undefined;
+      m_tokens = undefined;
+      m_token = undefined;
+    }
   };
 };
 
