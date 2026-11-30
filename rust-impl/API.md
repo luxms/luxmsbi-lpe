@@ -11,6 +11,7 @@ evidence and remaining coverage gaps are recorded in `coverage.json`.
 | `eval_lpe` | `Runtime::eval`, `eval_with_options` |
 | `eval_lisp` | `Runtime::eval_ast`, `eval_async` |
 | `EVAL` | `Runtime::eval_in` with an explicit environment |
+| `EVAL` on runtime-created AST values | `Runtime::eval_value_in` in the existing environment and control scope |
 | `STDLIB` | Standard-library environment installed by `Runtime::new` |
 | `$getvar$`, `$setvar$`, `$var$` | `lookup`, `lookup_async`, object-only `assign`, `assign_async`, `undefine` |
 | `makeSF` | `register_special` with raw AST arguments |
@@ -49,6 +50,48 @@ lexer/resource errors may have no diagnostic. This is not a reconstruction of
 the complete JS error tree or all diagnostic wording. UTF-16 span indices match
 JS internally; source and JSON input/output remain UTF-8. Ordinary `parse` and
 `parse_with_options` retain their existing error interface.
+
+## Runtime-Created Expressions
+
+`Runtime::eval_value_in(expression, env, options)` evaluates a native `Value`
+as syntax without recursively converting its arrays to JSON. It uses the same
+evaluator and special forms as `eval_in`, including lazy branches, native
+function heads, lexical contexts, promises and streams. Like `eval_in`, it does
+not start or reset a top-level control scope. Call it inside a host special form
+or use `ast_expression` followed by the usual `eval_ast`/`eval_async` entry point.
+
+Each selected call snapshots its immediate operands. Nested arrays remain live
+until evaluated, so a preceding operand can change a later nested expression.
+Unused branches are not traversed or rejected merely because they contain
+functions or reference cycles. Raw quotation retains the original runtime
+array/object identity. A selected array cycle in the same lexical environment
+is still rejected with `TypeError: Circular AST array`; this is a native safety
+guard, not a claim about JavaScript's behavior on recursive cyclic syntax.
+Normal recursive function calls create distinct lexical environments and remain
+subject to the existing evaluation limits.
+
+Host special forms supporting this API must use these helpers for raw arguments:
+
+- `ast_syntax(&ast)` inspects one syntax layer without evaluating it. Use this
+  before inspecting an array with `as_array`; nested expressions stay deferred.
+- `ast_value(&ast)` reads raw syntax as native data. It preserves existing
+  runtime handles, including functions and shared/cyclic arrays.
+- `ast_expression(value)` creates an expression reference; `ast_literal(value)`
+  continues to mean an already evaluated value, not an expression to execute.
+
+Returned AST references are runtime-local, not JSON transport. Never persist
+them or move them to another runtime. Active evaluations root newly expanded
+syntax across host-triggered GC. Hosts retaining expressions outside evaluation
+should root their native values with `collect_garbage` and recreate expression
+references afterward; a Rust `Ast` variable alone is not a GC root. Closures and stream continuations retain their
+captured syntax; completing, failing or dropping evaluation releases temporary
+roots. Existing host specials accepting only plain JSON ASTs are not implicitly
+made compatible with deferred arguments.
+
+`tests/runtime_values.rs` covers laziness, binding forms, function heads,
+mutation timing, collection, closures, streams, suspended-future cleanup,
+expired references and shared work/allocation/interrupt controls. This API does
+not implement V8 objects, macros or database callbacks.
 
 ## Portable JSON
 

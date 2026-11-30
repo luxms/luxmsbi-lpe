@@ -55,7 +55,7 @@ calibrate with `control_usage()` and representative workloads.
   token. Hosts must clear that token when appropriate. Existing runtime values
   and side effects are not rolled back. Use explicit GC with retained roots.
 - Suspended task facades retain their original shared budget, not a newly reset
-  one. Direct low-level `eval_in`, `call_value`, stream updates, conversions and
+  one. Direct low-level `eval_in`, `eval_value_in`, `call_value`, stream updates, conversions and
   constructors do not establish new scopes; use a top-level evaluation to apply
   controls. The public `tick` participates when a scope is active.
 - `control_usage()` reports current/last work and successfully reserved bytes.
@@ -130,6 +130,8 @@ Covered paths include:
   logical sparse-hole entries. Reshape counts repeated owned string payloads.
 - Evaluator literal/quoted JSON-to-value payloads and conservative intermediate
   reservations in JSON parsing/stringification.
+- Selected native AST snapshots and deferred-reference payloads. Unselected
+  nested arrays are not walked or charged as if they had been evaluated.
 - JSON serialization object-key snapshots and stable-sort scratch space,
   property-list copies, array index strings, escaped keys and traversal frames.
   Snapshots follow `toJSON`/replacer callbacks: values they replace are not

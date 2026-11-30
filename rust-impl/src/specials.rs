@@ -3,7 +3,7 @@ use crate::runtime::{StreamContext, StreamResolver};
 use crate::{Ast, EnvId, Error, EvalOptions, Result, Runtime, Value};
 use indexmap::IndexMap;
 use serde_json::json;
-use std::{cell::Cell, rc::Rc};
+use std::{borrow::Cow, cell::Cell, rc::Rc};
 
 fn format_parts(rt: &Runtime, values: &[Value]) -> Result<Value> {
     if !rt.controls_active()
@@ -152,57 +152,9 @@ fn wrong_type(message: &str) -> Error {
     Error::new("LPE_FUNC_WRONG_ARG_TYPE", message)
 }
 
-fn raw_string(rt: &mut Runtime, ast: &Ast) -> String {
-    let value = rt.from_json(ast);
-    rt.to_string(&value)
-}
-
-// An evaluated AST can contain actual functions and shared objects, not only JSON.
-fn value_ast(rt: &mut Runtime, value: Value) -> Result<Ast> {
-    value_ast_inner(rt, value, &mut std::collections::HashSet::new(), 0)
-}
-
-fn value_ast_inner(
-    rt: &mut Runtime,
-    value: Value,
-    seen: &mut std::collections::HashSet<usize>,
-    depth: usize,
-) -> Result<Ast> {
-    rt.tick()?;
-    if depth > 256 {
-        return Err(Error::new("LimitError", "AST conversion depth exceeded"));
-    }
-    if matches!(value, Value::Array(_)) {
-        let Value::Array(id) = value else {
-            unreachable!()
-        };
-        if !seen.insert(id) {
-            return Err(Error::new("TypeError", "Circular AST array"));
-        }
-        let values = rt.array_values(&value)?;
-        let ast = Ast::Array(
-            values
-                .into_iter()
-                .map(|v| value_ast_inner(rt, v, seen, depth + 1))
-                .collect::<Result<_>>()?,
-        );
-        seen.remove(&id);
-        Ok(ast)
-    } else if matches!(
-        value,
-        Value::Object(_)
-            | Value::Utf16(_)
-            | Value::Function(_)
-            | Value::Builtin(_)
-            | Value::Special(_)
-            | Value::Date(_)
-            | Value::Stream(_)
-            | Value::Promise(_)
-    ) {
-        Ok(rt.ast_literal(value))
-    } else {
-        rt.to_json(&value)
-    }
+fn raw_string(rt: &mut Runtime, ast: &Ast) -> Result<String> {
+    let value = rt.ast_value(ast)?;
+    Ok(rt.to_string(&value))
 }
 
 async fn lookup(rt: &mut Runtime, env: EnvId, name: &str, options: &EvalOptions) -> Result<Value> {
@@ -280,7 +232,7 @@ pub async fn call(
     rt.tick()?;
     match name {
         "[]" | "astToString" => {
-            let value = rt.checked_from_json(&arg(args, 0))?;
+            let value = rt.ast_value(&arg(args, 0))?;
             rt.checked_string_from_utf16(rt.checked_to_utf16(&value)?)
         }
         "throw" => {
@@ -294,34 +246,16 @@ pub async fn call(
             error.message = message;
             Err(error)
         }
-        "`" | "$AST$" => {
-            let ast = arg(args, 0);
-            if ast.get("$lpeInternalLiteral").is_some() {
-                rt.eval_in(&ast, env, options).await
-            } else {
-                rt.checked_from_json(&ast)
-            }
-        }
+        "`" | "$AST$" => rt.ast_value(&arg(args, 0)),
         "\"" | "'" | "q" => {
             if args.iter().skip(1).any(|v| v.as_str() == Some("_")) {
-                let ast = arg(args, 0);
-                let name = if ast.get("$lpeInternalLiteral").is_some() {
-                    let value = rt.eval_in(&ast, env, options).await?;
-                    rt.to_string(&value)
-                } else {
-                    raw_string(rt, &ast)
-                };
+                let name = raw_string(rt, &arg(args, 0))?;
                 lookup(rt, env, &name, options).await
             } else {
-                let ast = arg(args, 0);
-                let value = if ast.get("$lpeInternalLiteral").is_some() {
-                    rt.eval_in(&ast, env, options).await?
-                } else {
-                    rt.checked_from_json(&ast)?
-                };
+                let value = rt.ast_value(&arg(args, 0))?;
                 let value = rt.checked_string_from_utf16(rt.checked_to_utf16(&value)?)?;
                 for flag in args.iter().skip(1) {
-                    let name = format!("str>{}", raw_string(rt, flag));
+                    let name = format!("str>{}", raw_string(rt, flag)?);
                     if lookup(rt, env, &name, options).await?.is_callable() {
                         let literal = rt.ast_literal(value);
                         return rt.eval_in(&json!([name, literal]), env, options).await;
@@ -331,7 +265,9 @@ pub async fn call(
             }
         }
         "f\"" | "f'" | "formatString" => {
-            let flags = arg(args, 0)
+            let flags_ast = arg(args, 0);
+            let flags = rt
+                .ast_syntax(&flags_ast)?
                 .as_array()
                 .cloned()
                 .ok_or_else(|| Error::new("TypeError", "Format string flags must be an array"))?;
@@ -345,9 +281,11 @@ pub async fn call(
                 }
                 values
             };
+            let mut retained = args.to_vec();
+            retained.extend_from_slice(&flags);
             rt.unbox(
                 values,
-                StreamContext::new(env, options).with_asts(args),
+                StreamContext::new(env, options).with_asts(&retained),
                 Rc::new(move |rt, values, env, options| {
                     let flags = flags.clone();
                     Box::pin(async move {
@@ -366,13 +304,14 @@ pub async fn call(
             let mut acc = arg(args, 0);
             for next in args.iter().skip(1) {
                 rt.tick()?;
+                let syntax = rt.ast_syntax(next)?;
                 acc = if first
-                    && (!next.is_array()
-                        || (next[0] == "()" && next.as_array().is_some_and(|a| a.len() == 2)))
+                    && (!syntax.is_array()
+                        || (syntax[0] == "()" && syntax.as_array().is_some_and(|a| a.len() == 2)))
                 {
                     json!([".-", acc, next])
                 } else {
-                    let mut call = next
+                    let mut call = syntax
                         .as_array()
                         .cloned()
                         .ok_or_else(|| wrong_type("threadLast expects function calls"))?;
@@ -385,8 +324,8 @@ pub async fn call(
                 };
             }
             // A single scalar in threadFirst returns this AST, not its evaluation.
-            if first && !acc.is_array() {
-                return Ok(rt.from_json(&json!(["resolve", acc])));
+            if first && !rt.ast_syntax(&acc)?.is_array() {
+                return rt.ast_value(&json!(["resolve", acc]));
             }
             rt.eval_in(&acc, env, options).await
         }
@@ -551,7 +490,8 @@ pub async fn call(
                 name => name,
             };
             if args.len() == 2 {
-                if let Some(next) = args[1].as_array().filter(|a| {
+                let next_syntax = rt.ast_syntax(&args[1])?;
+                if let Some(next) = next_syntax.as_array().filter(|a| {
                     a.first()
                         .and_then(Ast::as_str)
                         .is_some_and(|op| matches!(op, "<" | "<=" | ">" | ">="))
@@ -560,10 +500,12 @@ pub async fn call(
                     let b = rt.eval_in(&arg(next, 1), env, options).await?;
                     let next = next.clone();
                     let op = op.to_owned();
+                    let mut retained = args.to_vec();
+                    retained.extend_from_slice(&next);
                     return rt
                         .unbox(
                             vec![a, b],
-                            StreamContext::new(env, options).with_asts(args),
+                            StreamContext::new(env, options).with_asts(&retained),
                             Rc::new(move |rt, values, env, options| {
                                 let next = next.clone();
                                 let op = op.clone();
@@ -610,32 +552,59 @@ pub async fn call(
                 missing_bindings = arg(args, 0);
                 &missing_bindings
             };
+            let mut bindings = rt.ast_syntax(bindings)?;
+            if bindings.get("$lpeInternalLiteral").is_some() {
+                let value = rt.ast_value(&bindings)?;
+                if matches!(value, Value::Object(_)) {
+                    let values = rt.object_values(&value)?;
+                    rt.charge_items::<[Ast; 3]>(values.len())?;
+                    let mut syntax = Vec::with_capacity(values.len());
+                    for (key, value) in values {
+                        syntax.push(Ast::Array(vec![
+                            Ast::String(key),
+                            rt.ast_expression(value)?,
+                        ]));
+                    }
+                    bindings = Cow::Owned(Ast::Array(syntax));
+                }
+            }
             let kv_array = !(bindings
                 .as_array()
                 .is_some_and(|a| a.first().is_some_and(Ast::is_string))
                 || bindings.get("$lpeInternalLiteral").is_some());
             let values = if !kv_array {
                 vec![
-                    if let Some(result) = rt.eval_scoped_immediate(bindings, env, options) {
+                    if let Some(result) = rt.eval_scoped_immediate(&bindings, env, options) {
                         result?
                     } else {
-                        rt.eval_in(bindings, env, options).await?
+                        rt.eval_in(&bindings, env, options).await?
                     },
                 ]
             } else {
-                let pairs: Vec<(std::borrow::Cow<'_, Ast>, &Ast)> = if let Some(obj) =
-                    bindings.as_object()
-                {
-                    obj.iter()
-                        .map(|(k, v)| (std::borrow::Cow::Owned(json!(k)), v))
-                        .collect()
-                } else if let Some(pairs) = bindings.as_array() {
+                let pair_syntax = bindings
+                    .as_array()
+                    .map(|pairs| {
+                        pairs
+                            .iter()
+                            .map(|pair| {
+                                let pair = rt.ast_syntax(pair)?;
+                                if !pair.as_array().is_some_and(|pair| pair.len() == 2) {
+                                    return Err(wrong_type(
+                                        "let bindings must contain [key, value] pairs",
+                                    ));
+                                }
+                                Ok(pair)
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .transpose()?;
+                let pairs: Vec<(Cow<'_, Ast>, &Ast)> = if let Some(obj) = bindings.as_object() {
+                    obj.iter().map(|(k, v)| (Cow::Owned(json!(k)), v)).collect()
+                } else if let Some(pairs) = &pair_syntax {
                     let mut result = vec![];
                     for pair in pairs {
-                        let pair = pair.as_array().filter(|p| p.len() == 2).ok_or_else(|| {
-                            wrong_type("let bindings must contain [key, value] pairs")
-                        })?;
-                        result.push((std::borrow::Cow::Borrowed(&pair[0]), &pair[1]));
+                        let pair = pair.as_array().unwrap();
+                        result.push((Cow::Borrowed(&pair[0]), &pair[1]));
                     }
                     result
                 } else {
@@ -684,9 +653,13 @@ pub async fn call(
         }
         "let*" | "letseq" | "letstar" => {
             let bindings = arg(args, 0);
-            let mut bindings = bindings.as_array().cloned().ok_or_else(|| {
-                Error::new("Error", "LISP: let* expression invalid bindings form")
-            })?;
+            let mut bindings = rt
+                .ast_syntax(&bindings)?
+                .as_array()
+                .cloned()
+                .ok_or_else(|| {
+                    Error::new("Error", "LISP: let* expression invalid bindings form")
+                })?;
             if bindings.first().is_some_and(array_constructor) {
                 bindings.remove(0);
             }
@@ -695,7 +668,7 @@ pub async fn call(
             }
             let mut local = env;
             for (index, pair) in bindings.iter().enumerate() {
-                let mut pair = pair.as_array().cloned().ok_or_else(|| {
+                let mut pair = rt.ast_syntax(pair)?.as_array().cloned().ok_or_else(|| {
                     Error::new("Error", "LISP: let* binding must be a [name, value] pair")
                 })?;
                 if pair.first().is_some_and(array_constructor) {
@@ -718,10 +691,12 @@ pub async fn call(
                 {
                     let mut rest = vec![Ast::Array(bindings[index + 1..].to_vec())];
                     rest.extend_from_slice(args.get(1..).unwrap_or(&[]));
+                    let mut retained = args.to_vec();
+                    retained.extend_from_slice(&rest);
                     return rt
                         .unbox(
                             vec![key, value],
-                            StreamContext::new(local, options).with_asts(args),
+                            StreamContext::new(local, options).with_asts(&retained),
                             Rc::new(move |rt, values, env, options| {
                                 let rest = rest.clone();
                                 Box::pin(async move {
@@ -748,16 +723,17 @@ pub async fn call(
         }
         "def" | ":=" | "assign" => {
             let target = arg(args, 0);
-            if name != "def" && target.is_array() {
-                let path = target.as_array().unwrap();
+            let target_syntax = rt.ast_syntax(&target)?;
+            if name != "def" && target_syntax.is_array() {
+                let path = target_syntax.as_array().unwrap();
                 if path.first().and_then(Ast::as_str) != Some(".") {
                     return Err(Error::new("LPE_LEFT_ARG_MUST_BE_LVALUE", ":="));
                 }
                 let root = arg(path, 1);
-                let obj = if root.is_array() {
+                let obj = if rt.ast_syntax(&root)?.is_array() {
                     rt.eval_in(&root, env, options).await?
                 } else {
-                    let key = raw_string(rt, &root);
+                    let key = raw_string(rt, &root)?;
                     let value = lookup(rt, env, &key, options).await?;
                     if value == Value::Undefined {
                         return Err(Error::new("LPE_VAR_NOT_FOUND", key));
@@ -817,11 +793,12 @@ pub async fn call(
                 } else {
                     rt.eval_in(&arg(args, 1), env, options).await?
                 };
-                let key = if name == "def" && target.is_array() && !rt.legacy_context_enabled() {
-                    rt.eval_in(&target, env, options).await?
-                } else {
-                    rt.from_json(&target)
-                };
+                let key =
+                    if name == "def" && target_syntax.is_array() && !rt.legacy_context_enabled() {
+                        rt.eval_in(&target, env, options).await?
+                    } else {
+                        rt.ast_value(&target)?
+                    };
                 if rt.legacy_context_enabled() {
                     let key = rt.to_string(&key);
                     rt.assign_async(env, &key, value, options).await
@@ -862,7 +839,7 @@ pub async fn call(
             .await
         }
         "resolve" => {
-            let key = raw_string(rt, &arg(args, 0));
+            let key = raw_string(rt, &arg(args, 0))?;
             lookup(rt, env, &key, options).await
         }
         "ctx" => {
@@ -880,7 +857,8 @@ pub async fn call(
             let mut values = vec![];
             let mut names = vec![];
             for ast in args {
-                let kwarg = ast.as_array().filter(|a| {
+                let syntax = rt.ast_syntax(ast)?;
+                let kwarg = syntax.as_array().filter(|a| {
                     a.len() == 3 && a[0] == "=" && (name == "makeHash" || a[1].is_string())
                 });
                 if let Some(pair) = kwarg {
@@ -1066,7 +1044,8 @@ pub async fn call(
         }
         "get_in" => {
             let origin = arg(args, 0);
-            let quoted = origin
+            let quoted = rt
+                .ast_syntax(&origin)?
                 .as_array()
                 .is_some_and(|a| matches!(a.first().and_then(Ast::as_str), Some("q" | "'" | "\"")));
             let mut values = vec![rt.eval_in(&origin, env, options).await?];
@@ -1165,7 +1144,7 @@ pub async fn call(
                     Box::pin(async move {
                         let input = values[0].clone();
                         let ast = match name.as_str() {
-                            "eval_ast" => value_ast(rt, input)?,
+                            "eval_ast" => rt.ast_expression(input)?,
                             "eval_lpe" | "str>EVAL" | "strToEVAL" => {
                                 rt.parse_source(&rt.to_string(&input))?
                             }
@@ -1370,14 +1349,17 @@ async fn define(
         statics = rt.object(IndexMap::new());
     }
     let mut index = 0;
-    while let Some(definition) = args
-        .get(index)
-        .and_then(Ast::as_array)
-        .filter(|a| a.first().is_some_and(array_constructor))
-    {
-        let body = definition
-            .last()
-            .and_then(Ast::as_array)
+    while let Some(definition) = args.get(index) {
+        let definition = rt.ast_syntax(definition)?;
+        let Some(definition) = definition
+            .as_array()
+            .filter(|a| a.first().is_some_and(array_constructor))
+        else {
+            break;
+        };
+        let body_syntax = rt.ast_syntax(definition.last().unwrap())?;
+        let body = body_syntax
+            .as_array()
             .filter(|a| {
                 a.first()
                     .and_then(Ast::as_str)
@@ -1389,8 +1371,8 @@ async fn define(
                     "Last argument of define must be <String> (\"func body at quotes\")",
                 )
             })?;
-        let source = raw_string(rt, &arg(body, 1));
-        let key = raw_string(rt, &arg(definition, 1));
+        let source = raw_string(rt, &arg(body, 1))?;
+        let key = raw_string(rt, &arg(definition, 1))?;
         let mut params = vec![];
         let state = rt.object(IndexMap::new());
         rt.set(&statics, &key, state.clone())?;
@@ -1398,7 +1380,8 @@ async fn define(
             .get(2..definition.len().saturating_sub(1))
             .unwrap_or(&[])
         {
-            let (name, value) = if let Some(pair) = parameter.as_array() {
+            let syntax = rt.ast_syntax(parameter)?;
+            let (name, value) = if let Some(pair) = syntax.as_array() {
                 if pair.first().and_then(Ast::as_str) != Some("=") {
                     return Err(Error::new(
                         "Error",
@@ -1443,12 +1426,18 @@ pub(crate) fn make_closure(
     let missing = (args.len() < 2).then(|| json!({"$lpe":"undefined"}));
     let missing = missing.as_ref().unwrap_or(&Ast::Null);
     let first = args.first().unwrap_or(missing);
+    // ->fn takes its body first: inspect only parameter syntax, never the body.
+    let first_syntax = if matches!(name, "->fn" | "toFn" | "defFn") {
+        Cow::Borrowed(first)
+    } else {
+        rt.ast_syntax(first)?
+    };
     let (params, body): (&[Ast], &Ast) = match name {
         "->fn" | "toFn" | "defFn" => (args.get(1..).unwrap_or(&[]), first),
         "fn" => {
-            let params = if first.is_string() {
-                std::slice::from_ref(first)
-            } else if let Some(list) = first.as_array() {
+            let params = if first_syntax.is_string() {
+                std::slice::from_ref(first_syntax.as_ref())
+            } else if let Some(list) = first_syntax.as_array() {
                 let skip = usize::from(list.first().is_some_and(array_constructor));
                 &list[skip..]
             } else {
@@ -1460,14 +1449,14 @@ pub(crate) fn make_closure(
             (params, args.get(1).unwrap_or(missing))
         }
         _ => {
-            let params = if let Some(list) = first.as_array().filter(|a| {
+            let params = if let Some(list) = first_syntax.as_array().filter(|a| {
                 a.first()
                     .and_then(Ast::as_str)
                     .is_some_and(|n| matches!(n, "tuple" | "()"))
             }) {
                 &list[1..]
             } else {
-                std::slice::from_ref(first)
+                std::slice::from_ref(first_syntax.as_ref())
             };
             (params, args.get(1).unwrap_or(missing))
         }
