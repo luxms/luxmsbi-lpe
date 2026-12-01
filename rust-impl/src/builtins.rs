@@ -454,7 +454,7 @@ pub(crate) fn parse_json_legacy(rt: &mut Runtime, value: &Value) -> Result<Value
     convert(rt, json)
 }
 
-fn js_space(c: char) -> bool {
+pub(crate) fn js_space(c: char) -> bool {
     matches!(
         c,
         '\t' | '\n' | '\x0b' | '\x0c' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'

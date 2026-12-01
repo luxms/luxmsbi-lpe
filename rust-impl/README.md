@@ -152,6 +152,14 @@ bindings and explicit host roots; hosts must pass any retained values as roots,
 including values captured inside opaque native callbacks or pending futures.
 Dropping a runtime releases its arenas. Collection is explicit, not automatic.
 
+String inputs to `Runtime::to_number` follow the ECMAScript
+[StringNumericLiteral grammar](https://tc39.es/ecma262/multipage/abstract-operations.html#sec-tonumber-applied-to-the-string-type):
+decimal/exponent forms, exact `Infinity` spelling, unsigned binary/octal/hex
+prefixes and JavaScript whitespace. Radix conversion has no integer-width cap;
+it uses fixed-size state and rounds once to the nearest binary64 value, with
+ties to even. Invalid trailing digits remain invalid after overflow. Object
+hook handling and source-code numeric literal parsing are separate paths.
+
 `EvalOptions` provides work, nesting, and loop limits. Cancellation is checked
 during evaluation and when a pending evaluation is polled. A host that sets the
 cancellation flag must also arrange for its executor to poll the future again.

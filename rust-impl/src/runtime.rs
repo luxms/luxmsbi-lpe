@@ -5,6 +5,8 @@ mod ast;
 mod controls;
 #[path = "immediate.rs"]
 mod immediate;
+#[path = "runtime_number.rs"]
+mod number;
 #[path = "runtime_string.rs"]
 mod string;
 pub use controls::{ControlUsage, RuntimeControls, RuntimeLimits};
@@ -1926,27 +1928,7 @@ impl Runtime {
                 }
             }
             Value::Date(ms) => *ms as f64,
-            Value::String(s) => {
-                let s = s.trim();
-                if s.is_empty() {
-                    return 0.0;
-                }
-                for (prefix, radix) in [
-                    ("0x", 16),
-                    ("0X", 16),
-                    ("0b", 2),
-                    ("0B", 2),
-                    ("0o", 8),
-                    ("0O", 8),
-                ] {
-                    if let Some(t) = s.strip_prefix(prefix) {
-                        return u64::from_str_radix(t, radix)
-                            .map(|n| n as f64)
-                            .unwrap_or(f64::NAN);
-                    }
-                }
-                s.parse().unwrap_or(f64::NAN)
-            }
+            Value::String(s) => number::from_string(s),
             Value::Array(_) => self.to_number(&Value::String(self.to_string(value))),
             _ => f64::NAN,
         }
