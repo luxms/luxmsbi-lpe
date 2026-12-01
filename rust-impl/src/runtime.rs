@@ -5,6 +5,8 @@ mod ast;
 mod controls;
 #[path = "immediate.rs"]
 mod immediate;
+#[path = "runtime_string.rs"]
+mod string;
 pub use controls::{ControlUsage, RuntimeControls, RuntimeLimits};
 #[path = "streams.rs"]
 mod streams;
@@ -394,6 +396,7 @@ pub struct Runtime {
     literals: Arena<Value>,
     array_properties: Rc<RefCell<HashMap<usize, IndexMap<String, Value>>>>,
     array_holes: Rc<RefCell<HashMap<usize, HashSet<usize>>>>,
+    string_joins: Rc<RefCell<HashSet<usize>>>,
     promises: PromiseArena,
     streams: Arena<streams::StreamState>,
     preserve_promises: Rc<Cell<bool>>,
@@ -457,6 +460,7 @@ impl Runtime {
             literals: self.literals.clone(),
             array_properties: self.array_properties.clone(),
             array_holes: self.array_holes.clone(),
+            string_joins: self.string_joins.clone(),
             promises: self.promises.clone(),
             streams: self.streams.clone(),
             preserve_promises: self.preserve_promises.clone(),
@@ -502,6 +506,7 @@ impl Runtime {
             active_syntax: Rc::default(),
             array_properties: Rc::default(),
             array_holes: Rc::default(),
+            string_joins: Rc::default(),
             steps: Rc::new(Cell::new(0)),
             budget: Rc::new(Cell::new(1_000_000)),
             depth: Rc::new(Cell::new(0)),
@@ -1606,6 +1611,24 @@ impl Runtime {
                 Value::String(self.canonical_name(name).into())
             }
             _ => Value::Undefined,
+        }
+    }
+    pub(crate) fn has_special_then(&self, value: &Value) -> bool {
+        let special = |value: &Value| {
+            matches!(value, Value::Special(_))
+                || matches!(value, Value::Function(id) if self.is_special_function(*id))
+        };
+        match value {
+            Value::Object(id) if *id != self.json_object => self
+                .objects
+                .borrow(*id)
+                .is_some_and(|fields| fields.get("then").is_some_and(special)),
+            Value::Array(id) if self.arrays.borrow(*id).is_some() => self
+                .array_properties
+                .borrow()
+                .get(id)
+                .is_some_and(|fields| fields.get("then").is_some_and(special)),
+            _ => false,
         }
     }
     pub fn has_own(&self, value: &Value, key: &str) -> bool {

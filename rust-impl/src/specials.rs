@@ -163,6 +163,40 @@ async fn lookup(rt: &mut Runtime, env: EnvId, name: &str, options: &EvalOptions)
     rt.lookup_async(env, name, &options, false).await
 }
 
+async fn quote_flag_name(
+    rt: &mut Runtime,
+    flag: &Ast,
+    env: EnvId,
+    options: &EvalOptions,
+) -> Result<String> {
+    let flag = rt.ast_value(flag)?;
+    let text = match rt.coerce_string_in(flag, env, options).await? {
+        Value::String(text) => text,
+        Value::Utf16(units) => {
+            rt.charge_size(units.len().checked_mul(3))?;
+            String::from_utf16_lossy(&units)
+        }
+        _ => unreachable!("String conversion returns text"),
+    };
+    rt.charge_size(text.len().checked_add(4))?;
+    Ok(format!("str>{text}"))
+}
+
+async fn quote_value(
+    rt: &mut Runtime,
+    ast: &Ast,
+    env: EnvId,
+    options: &EvalOptions,
+) -> Result<Value> {
+    let value = rt.ast_value(ast)?;
+    if matches!(value, Value::Object(_) | Value::Array(_)) {
+        rt.coerce_string_in(value, env, options).await
+    } else {
+        // Primitive quoting must retain the optimized evaluator's step/depth contract.
+        rt.checked_string_from_utf16(rt.checked_to_utf16(&value)?)
+    }
+}
+
 async fn sequence(
     rt: &mut Runtime,
     args: &[Ast],
@@ -252,16 +286,16 @@ pub async fn call(
                 let name = raw_string(rt, &arg(args, 0))?;
                 lookup(rt, env, &name, options).await
             } else {
-                let value = rt.ast_value(&arg(args, 0))?;
-                let value = rt.checked_string_from_utf16(rt.checked_to_utf16(&value)?)?;
                 for flag in args.iter().skip(1) {
-                    let name = format!("str>{}", raw_string(rt, flag)?);
+                    let name = quote_flag_name(rt, flag, env, options).await?;
                     if lookup(rt, env, &name, options).await?.is_callable() {
+                        let name = quote_flag_name(rt, flag, env, options).await?;
+                        let value = quote_value(rt, &arg(args, 0), env, options).await?;
                         let literal = rt.ast_literal(value);
                         return rt.eval_in(&json!([name, literal]), env, options).await;
                     }
                 }
-                Ok(value)
+                quote_value(rt, &arg(args, 0), env, options).await
             }
         }
         "f\"" | "f'" | "formatString" => {

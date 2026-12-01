@@ -12,6 +12,7 @@ evidence and remaining coverage gaps are recorded in `coverage.json`.
 | `eval_lisp` | `Runtime::eval_ast`, `eval_async` |
 | `EVAL` | `Runtime::eval_in` with an explicit environment |
 | `EVAL` on runtime-created AST values | `Runtime::eval_value_in` in the existing environment and control scope |
+| Ordinary `String(value)` in host integrations | `Runtime::coerce_string_in` in the existing environment and control scope |
 | `STDLIB` | Standard-library environment installed by `Runtime::new` |
 | `$getvar$`, `$setvar$`, `$var$` | `lookup`, `lookup_async`, object-only `assign`, `assign_async`, `undefine` |
 | `makeSF` | `register_special` with raw AST arguments |
@@ -92,6 +93,26 @@ made compatible with deferred arguments.
 mutation timing, collection, closures, streams, suspended-future cleanup,
 expired references and shared work/allocation/interrupt controls. This API does
 not implement V8 objects, macros or database callbacks.
+
+## Ordinary String Conversion
+
+`Runtime::coerce_string_in(value, env, options)` returns `Value::String` or
+`Value::Utf16`. It invokes ordinary live `toString`/`valueOf` hooks in String-hint
+order. Arrays use their current `join` method; default join snapshots length,
+reads elements live, and suppresses active array cycles, including reentrant
+joins from callbacks. Repeated noncyclic references are converted separately.
+Noncallable hooks are skipped, nonprimitive results trigger fallback, and failure
+to produce a primitive reports `TypeError: Cannot convert object to primitive value`.
+`toJSON` is not used. Promise results from hooks remain objects, not implicitly
+awaited values; ordinary returned LPE functions retain their callback semantics.
+
+The API preserves native identity and GC roots across callbacks, shares existing
+work/allocation/depth/cancellation controls, and does not start a new evaluation.
+Default array traversal is iterative. `q` and its quote aliases use this behavior
+for objects/arrays while retaining the optimized evaluator's primitive budget
+contract and source-defined flag-selection order. Other arithmetic/numeric
+coercions and host-specific Date/function formatting are not changed by this API.
+`tests/string_coercion.rs` and `tests/string_controls.rs` cover these contracts.
 
 ## Portable JSON
 
