@@ -28,13 +28,8 @@ pub(crate) fn key(key: &str) -> Result<()> {
 
 impl Runtime {
     pub(crate) fn validate_value(&self, value: &Value) -> Result<()> {
-        if matches!(value, Value::Object(_) | Value::Array(_)) {
-            let then = self.get(value, "then");
-            if matches!(then, Value::Special(_))
-                || matches!(then, Value::Function(id) if self.is_special_function(id))
-            {
-                return Err(error("Special forms cannot be used as then callbacks"));
-            }
+        if self.has_special_then(value) {
+            return Err(error("Special forms cannot be used as then callbacks"));
         }
         Ok(())
     }

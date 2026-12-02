@@ -1,8 +1,14 @@
 use crate::{Ast, Error, Result, Value};
+#[path = "runtime_ast.rs"]
+mod ast;
 #[path = "controls.rs"]
 mod controls;
 #[path = "immediate.rs"]
 mod immediate;
+#[path = "runtime_number.rs"]
+mod number;
+#[path = "runtime_string.rs"]
+mod string;
 pub use controls::{ControlUsage, RuntimeControls, RuntimeLimits};
 #[path = "streams.rs"]
 mod streams;
@@ -392,11 +398,14 @@ pub struct Runtime {
     literals: Arena<Value>,
     array_properties: Rc<RefCell<HashMap<usize, IndexMap<String, Value>>>>,
     array_holes: Rc<RefCell<HashMap<usize, HashSet<usize>>>>,
+    string_joins: Rc<RefCell<HashSet<usize>>>,
     promises: PromiseArena,
     streams: Arena<streams::StreamState>,
     preserve_promises: Rc<Cell<bool>>,
     tasks: Rc<RefCell<Vec<Weak<RefCell<TaskRoots>>>>>,
     task_roots: Option<Rc<RefCell<TaskRoots>>>,
+    syntax_roots: ast::SyntaxRoots,
+    active_syntax: ast::ActiveSyntax,
     steps: Rc<Cell<usize>>,
     budget: Rc<Cell<usize>>,
     depth: Rc<Cell<usize>>,
@@ -453,11 +462,14 @@ impl Runtime {
             literals: self.literals.clone(),
             array_properties: self.array_properties.clone(),
             array_holes: self.array_holes.clone(),
+            string_joins: self.string_joins.clone(),
             promises: self.promises.clone(),
             streams: self.streams.clone(),
             preserve_promises: self.preserve_promises.clone(),
             tasks: self.tasks.clone(),
             task_roots: Some(roots),
+            syntax_roots: Rc::default(),
+            active_syntax: Rc::new(RefCell::new(self.active_syntax.borrow().clone())),
             steps: self.steps.clone(),
             budget: self.budget.clone(),
             depth: Rc::new(Cell::new(self.depth.get())),
@@ -492,8 +504,11 @@ impl Runtime {
             preserve_promises: Rc::new(Cell::new(false)),
             tasks: Rc::default(),
             task_roots: None,
+            syntax_roots: Rc::default(),
+            active_syntax: Rc::default(),
             array_properties: Rc::default(),
             array_holes: Rc::default(),
+            string_joins: Rc::default(),
             steps: Rc::new(Cell::new(0)),
             budget: Rc::new(Cell::new(1_000_000)),
             depth: Rc::new(Cell::new(0)),
@@ -1600,6 +1615,24 @@ impl Runtime {
             _ => Value::Undefined,
         }
     }
+    pub(crate) fn has_special_then(&self, value: &Value) -> bool {
+        let special = |value: &Value| {
+            matches!(value, Value::Special(_))
+                || matches!(value, Value::Function(id) if self.is_special_function(*id))
+        };
+        match value {
+            Value::Object(id) if *id != self.json_object => self
+                .objects
+                .borrow(*id)
+                .is_some_and(|fields| fields.get("then").is_some_and(special)),
+            Value::Array(id) if self.arrays.borrow(*id).is_some() => self
+                .array_properties
+                .borrow()
+                .get(id)
+                .is_some_and(|fields| fields.get("then").is_some_and(special)),
+            _ => false,
+        }
+    }
     pub fn has_own(&self, value: &Value, key: &str) -> bool {
         if self.is_json_object(value) {
             return matches!(key, "parse" | "stringify");
@@ -1895,27 +1928,7 @@ impl Runtime {
                 }
             }
             Value::Date(ms) => *ms as f64,
-            Value::String(s) => {
-                let s = s.trim();
-                if s.is_empty() {
-                    return 0.0;
-                }
-                for (prefix, radix) in [
-                    ("0x", 16),
-                    ("0X", 16),
-                    ("0b", 2),
-                    ("0B", 2),
-                    ("0o", 8),
-                    ("0O", 8),
-                ] {
-                    if let Some(t) = s.strip_prefix(prefix) {
-                        return u64::from_str_radix(t, radix)
-                            .map(|n| n as f64)
-                            .unwrap_or(f64::NAN);
-                    }
-                }
-                s.parse().unwrap_or(f64::NAN)
-            }
+            Value::String(s) => number::from_string(s),
             Value::Array(_) => self.to_number(&Value::String(self.to_string(value))),
             _ => f64::NAN,
         }
@@ -2141,6 +2154,7 @@ impl Runtime {
         if let Some(roots) = &self.task_roots {
             roots.borrow_mut().literals.push(id);
         }
+        self.retain_syntax_literal(id);
         json!({"$lpeInternalLiteral":id})
     }
     pub fn eval(&mut self, source: &str) -> Result<Value> {
@@ -2271,6 +2285,10 @@ impl Runtime {
             let _guard = self.enter_eval(options)?;
             // Host special forms may collect while this lexical scope is active.
             let roots = self.roots(ast, env);
+            let _syntax_scope = self.enter_syntax_scope(&roots);
+            let _expression_scope = self.enter_expression_scope(ast, env)?;
+            let expanded = self.ast_syntax(ast)?;
+            let ast = expanded.as_ref();
             if let Some(id) = ast.get("$lpeInternalLiteral").and_then(Json::as_u64) {
                 let value = self
                     .literals
@@ -2335,7 +2353,7 @@ impl Runtime {
                             }
                             _ if !operator.is_callable() => {
                                 let label = if operator.is_nullish() {
-                                    let original = self.from_json(&expression[0]);
+                                    let original = self.ast_value(&expression[0])?;
                                     self.to_string(&original)
                                 } else {
                                     self.to_string(&operator)
@@ -2374,17 +2392,20 @@ impl Runtime {
                         };
                         if let Value::Function(id) = result {
                             if let Some(Function::Skip { callback, ast }) = self.functions.get(id) {
+                                roots.retain_task_value(&result);
                                 callbacks.push(callback);
                                 if let Some(a) = ast {
-                                    expression = std::borrow::Cow::Owned(match a {
-                                        Json::Array(list) => list,
-                                        _ => {
-                                            return Err(Error::new(
-                                                "TypeError",
-                                                "Skip AST must be an array",
-                                            ))
-                                        }
-                                    });
+                                    expression = std::borrow::Cow::Owned(
+                                        match self.ast_syntax(&a)?.into_owned() {
+                                            Json::Array(list) => list,
+                                            _ => {
+                                                return Err(Error::new(
+                                                    "TypeError",
+                                                    "Skip AST must be an array",
+                                                ))
+                                            }
+                                        },
+                                    );
                                     if expression.is_empty() {
                                         return Err(Error::new("TypeError", "Skip AST is empty"));
                                     }
@@ -2928,7 +2949,8 @@ impl Runtime {
             let mut arguments = asts.to_vec();
             let mut arg_names = vec![String::new(); asts.len()];
             for (i, ast) in asts.iter().enumerate() {
-                if let Some(a) = ast
+                let syntax = self.ast_syntax(ast)?;
+                if let Some(a) = syntax
                     .as_array()
                     .filter(|a| a.len() == 3 && a[0] == "=" && a[1].is_string())
                 {
@@ -3259,7 +3281,11 @@ impl Runtime {
             match ast {
                 Json::Array(a) => pending.extend(a),
                 Json::Object(o) => {
-                    if let Some(id) = o.get("$lpeInternalLiteral").and_then(Json::as_u64) {
+                    if let Some(id) = o
+                        .get("$lpeInternalLiteral")
+                        .or_else(|| o.get("$lpeInternalExpression"))
+                        .and_then(Json::as_u64)
+                    {
                         if live.insert(id as usize) {
                             if let Some(v) = self.literals.get(id as usize) {
                                 values.push(v.clone());

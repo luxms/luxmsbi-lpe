@@ -1,0 +1,175 @@
+use super::*;
+
+struct JoinFrame {
+    value: Value,
+    length: usize,
+    next: usize,
+    _roots: RootGuard,
+    _depth: DepthGuard,
+    _join: JoinGuard,
+}
+
+struct JoinGuard {
+    active: Rc<RefCell<HashSet<usize>>>,
+    id: usize,
+}
+
+impl Drop for JoinGuard {
+    fn drop(&mut self) {
+        self.active.borrow_mut().remove(&self.id);
+    }
+}
+
+fn primitive(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Undefined
+            | Value::Null
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::String(_)
+            | Value::Utf16(_)
+    )
+}
+
+impl Runtime {
+    // Non-callable own properties shadow the inherited methods without needing
+    // an owned copy of an otherwise unused payload.
+    fn string_hook(&self, value: &Value, key: &str) -> Option<Value> {
+        let callable = |value: &Value| value.is_callable().then(|| value.clone());
+        match value {
+            Value::Object(id) => self
+                .objects
+                .borrow(*id)
+                .and_then(|fields| fields.get(key).and_then(callable)),
+            Value::Array(id) => self
+                .array_properties
+                .borrow()
+                .get(id)
+                .and_then(|fields| fields.get(key).and_then(callable)),
+            _ => None,
+        }
+    }
+
+    /// Ordinary String conversion of application values, including live
+    /// toString/valueOf hooks and array join. Returns String or Utf16 and shares
+    /// the caller's evaluation controls; it does not start or reset a budget.
+    pub fn coerce_string_in<'a>(
+        &'a mut self,
+        value: Value,
+        env: EnvId,
+        options: &'a EvalOptions,
+    ) -> LocalBoxFuture<'a, Result<Value>> {
+        Box::pin(async move {
+            let _depth = self.enter_call(options)?;
+            self.validate_value(&value)?;
+            let mut frames: Vec<JoinFrame> = Vec::new();
+            let mut next = Some(value);
+            let mut output = Vec::new();
+            loop {
+                if let Some(mut value) = next.take() {
+                    self.tick()?;
+                    let roots = if matches!(value, Value::Object(_) | Value::Array(_)) {
+                        self.charge_items::<TaskRoots>(1)?;
+                        self.charge_items::<Weak<RefCell<TaskRoots>>>(1)?;
+                        let roots = self.roots(&Ast::Null, env);
+                        roots.retain_task_value(&value);
+                        Some(roots)
+                    } else {
+                        None
+                    };
+                    let mut join = false;
+                    if matches!(value, Value::Object(_) | Value::Array(_)) {
+                        let mut converted = None;
+                        for method in ["toString", "valueOf"] {
+                            self.tick()?;
+                            // Read each method only after the previous callback.
+                            let result = if self.has_own(&value, method) {
+                                let Some(hook) = self.string_hook(&value, method) else {
+                                    continue;
+                                };
+                                self.call_json_callback(hook, Vec::new(), env, options)
+                                    .await?
+                            } else if method == "valueOf" {
+                                continue;
+                            } else if matches!(value, Value::Array(_)) {
+                                if self.has_own(&value, "join") {
+                                    if let Some(hook) = self.string_hook(&value, "join") {
+                                        self.call_json_callback(hook, Vec::new(), env, options)
+                                            .await?
+                                    } else {
+                                        Value::String("[object Array]".into())
+                                    }
+                                } else {
+                                    join = true;
+                                    break;
+                                }
+                            } else {
+                                Value::String("[object Object]".into())
+                            };
+                            if primitive(&result) {
+                                converted = Some(result);
+                                break;
+                            }
+                        }
+                        if !join {
+                            value = converted.ok_or_else(|| {
+                                Error::new("TypeError", "Cannot convert object to primitive value")
+                            })?;
+                        }
+                    }
+                    if join {
+                        // Only default join suppresses an active array cycle;
+                        // custom hooks still run on repeated references.
+                        let Value::Array(id) = value else {
+                            unreachable!("default join requires an array");
+                        };
+                        if !self.string_joins.borrow().contains(&id) {
+                            let depth = self.enter_call(options)?;
+                            let length = self.borrow_array(&value)?.len();
+                            self.charge_items::<JoinFrame>(1)?;
+                            self.charge_items::<usize>(1)?;
+                            self.string_joins.borrow_mut().insert(id);
+                            let join = JoinGuard {
+                                active: self.string_joins.clone(),
+                                id,
+                            };
+                            frames.reserve_exact(1);
+                            frames.push(JoinFrame {
+                                value,
+                                length,
+                                next: 0,
+                                _roots: roots.expect("array conversion is rooted"),
+                                _depth: depth,
+                                _join: join,
+                            });
+                        }
+                    } else {
+                        self.append_units(&mut output, &self.checked_to_utf16(&value)?)?;
+                    }
+                }
+                let Some(frame) = frames.last_mut() else {
+                    return self.checked_string_from_utf16(output);
+                };
+                self.tick()?;
+                if frame.next == frame.length {
+                    frames.pop();
+                } else {
+                    if frame.next != 0 {
+                        self.append_units(&mut output, &[44])?;
+                    }
+                    // Reserve the copied element before get_index clones it.
+                    // Length is snapshotted, but elements remain live reads.
+                    if let Some(value) = self.borrow_array(&frame.value)?.get(frame.next) {
+                        self.charge_value(value)?;
+                    }
+                    let value = self.get_index(&frame.value, frame.next);
+                    frame.next += 1;
+                    if !value.is_nullish() {
+                        next = Some(value);
+                    }
+                }
+            }
+        })
+    }
+}

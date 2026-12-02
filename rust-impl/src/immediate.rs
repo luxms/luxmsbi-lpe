@@ -387,7 +387,9 @@ impl Runtime {
 
                     Operator::Special(name) if matches!(*name, "`" | "$AST$") => {
                         let ast = list.get(1)?;
-                        if ast.get("$lpeInternalLiteral").is_some() {
+                        if ast.get("$lpeInternalLiteral").is_some()
+                            || ast.get("$lpeInternalExpression").is_some()
+                        {
                             return None;
                         }
                         Operation::RawQuote(ast)
@@ -511,7 +513,7 @@ impl Runtime {
             Operation::RawQuote(ast) => {
                 self.tick()?;
                 self.tick()?;
-                Ok(self.from_json(ast))
+                self.ast_value(ast)
             }
             Operation::Closure(name, args, env) => {
                 self.tick()?;

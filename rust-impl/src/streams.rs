@@ -432,7 +432,14 @@ impl Runtime {
             if !args.iter().any(|value| matches!(value, Value::Stream(_))) {
                 if args.iter().any(|value| matches!(value, Value::Promise(_))) {
                     let mut task = roots;
+                    let ancestry: Vec<_> = self
+                        .active_syntax
+                        .borrow()
+                        .values()
+                        .filter_map(std::rc::Weak::upgrade)
+                        .collect();
                     let future = async move {
+                        let _ancestry = ancestry;
                         let values = task.resolve_stream_arguments(args).await?;
                         resolve(&mut task, values, context.env, context.options).await
                     };

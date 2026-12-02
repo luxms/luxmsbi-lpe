@@ -55,7 +55,7 @@ calibrate with `control_usage()` and representative workloads.
   token. Hosts must clear that token when appropriate. Existing runtime values
   and side effects are not rolled back. Use explicit GC with retained roots.
 - Suspended task facades retain their original shared budget, not a newly reset
-  one. Direct low-level `eval_in`, `call_value`, stream updates, conversions and
+  one. Direct low-level `eval_in`, `eval_value_in`, `call_value`, stream updates, conversions and
   constructors do not establish new scopes; use a top-level evaluation to apply
   controls. The public `tick` participates when a scope is active.
 - `control_usage()` reports current/last work and successfully reserved bytes.
@@ -130,6 +130,12 @@ Covered paths include:
   logical sparse-hole entries. Reshape counts repeated owned string payloads.
 - Evaluator literal/quoted JSON-to-value payloads and conservative intermediate
   reservations in JSON parsing/stringification.
+- Selected native AST snapshots and deferred-reference payloads. Unselected
+  nested arrays are not walked or charged as if they had been evaluated.
+- JSON serialization object-key snapshots and stable-sort scratch space,
+  property-list copies, array index strings, escaped keys and traversal frames.
+  Snapshots follow `toJSON`/replacer callbacks: values they replace are not
+  traversed or precharged unnecessarily.
 - Host reservations via `charge_intermediate(bytes)`, called BEFORE allocating
   a host payload. Outside a controlled scope it is a no-op.
 
@@ -142,6 +148,22 @@ allocations, and already-materialized host inputs. Existing infallible public
 constructors (`array`, `object`, `from_json`, etc.) remain trusted host APIs.
 The allocator is not replaced; OOM is not converted into an LPE error. Use OS
 process/container limits and input-size policies when hard isolation is required.
+
+## JSON traversal
+
+Callback-aware JSON serialization uses an explicit container stack rather than
+recursive future polling. The existing 256-level JSON guard is unchanged; deep
+input reaches that guard without exhausting a 2 MiB native thread stack.
+Container frames retain GC roots across callbacks and suspension, and are
+released on success, error, cancellation or dropped evaluation. Object keys and
+array length are snapshotted, but later sibling values remain live reads.
+
+`tests/json_controls.rs` exercises nested arrays/objects in isolated child
+processes, recovery, key reservations before child callbacks, and root-callback
+replacement of unused large objects. The ignored child entry is explicitly run
+by its parent test; it is not an untested behavior. The checks do not change
+WASI defaults, install native threads in the library, or expand the heap-bound
+guarantees above.
 
 ## Verification commands
 
