@@ -145,7 +145,7 @@ impl Runtime {
         Ok(new)
     }
 
-    fn regexp_display_field(&self, receiver: &Value, name: &str) -> Result<Value> {
+    pub(super) fn regexp_display_field(&self, receiver: &Value, name: &str) -> Result<Value> {
         let Value::RegExp(id) = receiver else {
             unreachable!("RegExp receiver")
         };
@@ -211,54 +211,31 @@ impl Runtime {
         })
     }
 
-    async fn regexp_length(
+    pub(super) async fn regexp_number(
         &mut self,
-        mut value: Value,
+        value: Value,
         env: EnvId,
         options: &EvalOptions,
     ) -> Result<f64> {
-        let roots = self.call_roots(&Value::Undefined, std::slice::from_ref(&value), env);
-        if !primitive(&value) {
-            let mut converted = None;
-            for name in ["valueOf", "toString"] {
-                self.tick()?;
-                let result = if self.has_own(&value, name) {
-                    let Some(method) = self.string_hook(&value, name)? else {
-                        continue;
-                    };
-                    self.call_host_callback(method, Vec::new(), env, options)
-                        .await?
-                } else if name == "valueOf" {
-                    if let Value::Date(ms) = value {
-                        Value::Number(ms as f64)
-                    } else {
-                        continue;
-                    }
-                } else if matches!(value, Value::Array(_)) {
-                    // No own toString: reuse the bounded default join, including live join hooks.
-                    self.coerce_string_in(value.clone(), env, options).await?
-                } else if matches!(value, Value::RegExp(_)) {
-                    self.regexp_to_string(value.clone(), env, options).await?
-                } else {
-                    Value::String(self.to_string(&value))
-                };
-                roots.retain_task_value(&result);
-                if primitive(&result) {
-                    converted = Some(result);
-                    break;
-                }
-            }
-            value = converted.ok_or_else(|| {
-                Error::new("TypeError", "Cannot convert object to primitive value")
-            })?;
-        }
-        let number = match &value {
+        let value = self
+            .coerce_primitive_in(value, PrimitiveHint::Number, env, options)
+            .await?;
+        Ok(match &value {
             Value::Utf16(units) => {
                 self.charge_size(units.len().checked_mul(3))?;
                 number::from_string(&String::from_utf16_lossy(units))
             }
             _ => self.to_number(&value),
-        };
+        })
+    }
+
+    pub(super) async fn regexp_length(
+        &mut self,
+        value: Value,
+        env: EnvId,
+        options: &EvalOptions,
+    ) -> Result<f64> {
+        let number = self.regexp_number(value, env, options).await?;
         Ok(if number.is_nan() || number <= 0.0 {
             0.0
         } else {
@@ -269,7 +246,7 @@ impl Runtime {
     async fn regexp_exec(
         &mut self,
         receiver: &Value,
-        text: &Value,
+        units: &[u16],
         env: EnvId,
         options: &EvalOptions,
     ) -> Result<Value> {
@@ -287,7 +264,6 @@ impl Runtime {
         };
         // Even non-global expressions perform ToLength(lastIndex), then ignore it.
         let last_index = self.regexp_length(last_index, env, options).await?;
-        let units = self.checked_to_utf16(text)?;
         let stateful = compiled.engine.global || compiled.engine.sticky;
         let offset = if stateful { last_index } else { 0.0 };
         let found = if offset > units.len() as f64 {
@@ -295,7 +271,7 @@ impl Runtime {
         } else {
             compiled
                 .engine
-                .find_controlled(self, &units, offset as usize)?
+                .find_controlled(self, units, offset as usize)?
         };
         if stateful {
             let last_index = found.as_ref().map_or(0, regress::Match::end);
@@ -304,9 +280,33 @@ impl Runtime {
         match found {
             None => Ok(Value::Null),
             Some(found) => {
-                crate::builtins::regexp_match_value(self, &units, &found, compiled.engine.indices)
+                crate::builtins::regexp_match_value(self, units, &found, compiled.engine.indices)
             }
         }
+    }
+
+    pub(super) async fn regexp_exec_abstract(
+        &mut self,
+        receiver: &Value,
+        text: &Value,
+        units: &[u16],
+        env: EnvId,
+        options: &EvalOptions,
+    ) -> Result<Value> {
+        let result = if let Some(method) = self.string_hook(receiver, "exec")? {
+            self.charge_value(text)?;
+            self.call_host_callback(method, vec![text.clone()], env, options)
+                .await?
+        } else {
+            self.regexp_exec(receiver, units, env, options).await?
+        };
+        if !matches!(result, Value::Null) && primitive(&result) {
+            return Err(Error::new(
+                "TypeError",
+                "RegExp exec method returned something other than an Object or null",
+            ));
+        }
+        Ok(result)
     }
 
     pub(super) fn call_regexp_method<'a>(
@@ -342,28 +342,18 @@ impl Runtime {
                         )
                         .await?;
                     roots.retain_task_value(&text);
-                    let custom_exec = if name == "test" {
-                        self.string_hook(&receiver, "exec")?
-                    } else {
-                        None
-                    };
-                    let result = if let Some(method) = custom_exec {
-                        self.call_host_callback(method, vec![text], env, options)
+                    let units = self.checked_to_utf16(&text)?;
+                    let result = if name == "test" {
+                        self.regexp_exec_abstract(&receiver, &text, &units, env, options)
                             .await?
                     } else {
-                        self.regexp_exec(&receiver, &text, env, options).await?
+                        self.regexp_exec(&receiver, &units, env, options).await?
                     };
                     if name == "exec" {
                         return Ok(result);
                     }
                     if matches!(result, Value::Null) {
                         return Ok(Value::Bool(false));
-                    }
-                    if primitive(&result) {
-                        return Err(Error::new(
-                            "TypeError",
-                            "RegExp exec method returned something other than an Object or null",
-                        ));
                     }
                     Ok(Value::Bool(true))
                 }

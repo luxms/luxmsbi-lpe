@@ -1,4 +1,4 @@
-use lpe::{parse, Error, EvalOptions, Runtime, Value};
+use lpe::{parse, Error, EvalOptions, PrimitiveHint, Runtime, Value};
 
 fn main() -> lpe::Result<()> {
     let mut runtime = Runtime::new();
@@ -73,6 +73,30 @@ fn main() -> lpe::Result<()> {
             &EvalOptions::default()
         ))?,
         Value::Bool(true)
+    );
+
+    let matched = runtime.eval("invoke(\"aba\", \"match\", pattern)")?;
+    assert_eq!(runtime.to_json(&matched)?, serde_json::json!(["a", "a"]));
+    assert_eq!(
+        runtime.eval("invoke(\"aba\", \"replaceAll\", pattern, \"$<letter>!\")")?,
+        Value::String("a!ba!".into())
+    );
+    assert_eq!(
+        runtime.eval("invoke(\"aba\", \"replace\", pattern, fn(match, \"X\"))")?,
+        Value::String("XbX".into())
+    );
+    let array = runtime.array(Vec::new());
+    let join = runtime.eval("fn(unused, 7)")?;
+    runtime.set(&array, "join", join)?;
+    assert!(runtime.own_callable(&array, "join")?.is_some());
+    assert_eq!(
+        futures::executor::block_on(runtime.coerce_primitive_in(
+            array,
+            PrimitiveHint::Default,
+            environment,
+            &EvalOptions::default()
+        ))?,
+        Value::Number(7.0)
     );
 
     // Values kept by the host must be passed as roots at collection boundaries.

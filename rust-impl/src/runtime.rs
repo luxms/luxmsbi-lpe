@@ -7,8 +7,13 @@ mod controls;
 mod immediate;
 #[path = "runtime_number.rs"]
 mod number;
+#[path = "runtime_primitive.rs"]
+mod primitive;
 #[path = "runtime_regexp.rs"]
 mod regexp;
+#[path = "runtime_regexp_string.rs"]
+mod regexp_string;
+pub use primitive::PrimitiveHint;
 #[path = "runtime_string.rs"]
 mod string;
 pub use controls::{ControlUsage, RuntimeControls, RuntimeLimits};
@@ -2925,6 +2930,21 @@ impl Runtime {
                         .await
                 }
                 Value::Builtin(name) => {
+                    if matches!(name.as_str(), "invoke" | "_call_obj_meth_")
+                        && matches!(args.first(), Some(Value::String(_) | Value::Utf16(_)))
+                        && matches!(args.get(2), Some(Value::RegExp(_)))
+                    {
+                        if let Some(method) = args.get(1).and_then(regexp_string::method_name) {
+                            let mut args = args;
+                            args.remove(1);
+                            return self.regexp_string_builtin(method, args, env, options).await;
+                        }
+                    }
+                    if matches!(name.as_str(), "replace" | "replaceAll")
+                        && matches!(args.get(1), Some(Value::RegExp(_)))
+                    {
+                        return self.regexp_string_builtin(&name, args, env, options).await;
+                    }
                     let first = args.first().cloned().unwrap_or(Value::Undefined);
                     match name.as_str() {
                         "JSON.parse" | "JSON.stringify" => {
@@ -3202,6 +3222,17 @@ impl Runtime {
         options: &'a EvalOptions,
     ) -> LocalBoxFuture<'a, Result<Value>> {
         Box::pin(async move {
+            if matches!(receiver, Value::String(_) | Value::Utf16(_))
+                && matches!(name, "match" | "replace" | "replaceAll")
+                && matches!(args.first(), Some(Value::RegExp(_)))
+            {
+                let mut parameters = args;
+                self.charge_items::<Value>(1)?;
+                parameters.insert(0, receiver);
+                return self
+                    .regexp_string_builtin(name, parameters, env, options)
+                    .await;
+            }
             if matches!(receiver, Value::RegExp(_)) {
                 return self
                     .call_regexp_method(receiver, name, args, env, options)

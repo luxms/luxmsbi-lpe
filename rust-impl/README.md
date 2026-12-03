@@ -336,8 +336,11 @@ portable equivalents and the separate documentation-only exclusions.
   pattern/flag semantics using `regress`. Hosts can also create typed regex
   values with `Runtime::regexp`; safe own-property access, mutable `lastIndex`,
   `invoke` methods, String/JSON conversion and GC are supported without exposing
-  a global constructor. Regex-taking overloads in existing string-pattern
-  functions and arbitrary JS prototype APIs are not implied by this host API.
+  a global constructor. Typed regexes also work with string `match`, `replace`,
+  and `replaceAll` methods and global `replace`/`replaceAll`. Their converted
+  flags behavior follows Node 26, with the Node 22 difference documented in
+  [API.md](API.md). Other string-pattern overloads and arbitrary JS prototype
+  APIs are not implied by this host API.
 
 ### Documentation remains JS/V8-only
 

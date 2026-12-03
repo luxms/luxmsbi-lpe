@@ -326,13 +326,50 @@ including named captures and `d` indices. Non-global matching still converts
 `lastIndex` to a length before ignoring it. Empty matches do not automatically
 advance `lastIndex`.
 
+Typed regexes are accepted by `invoke(text, "match", pattern)`,
+`invoke(text, "replace", pattern, replacement)`, and
+`invoke(text, "replaceAll", pattern, replacement)`, including internal UTF-16
+strings. Global LPE `replace` and `replaceAll` use the same regex path. Hosts
+can call these through `call_host_callback(Value::Builtin("invoke"), ...)`;
+no additional public callback API is required. String-pattern overloads are
+unchanged.
+
+`coerce_primitive_in(value, PrimitiveHint, env, options)` exposes narrow ordinary
+primitive conversion for host algorithms that need default/number/string hint
+ordering without immediately stringifying the result. `PrimitiveHint::Default`
+uses number order except for Date; `Number` and `String` choose the explicit
+order. Methods are read live and called at most once in that order. An array's
+default `toString` invokes its live `join` once: a nonprimitive join result does
+not restart conversion or retry `valueOf`. Numeric regex lengths/positions use
+this helper. General arithmetic and the existing String evaluator entry point
+are unchanged; no `Symbol.toPrimitive` reflection is introduced.
+
+These paths target the converted-`flags` contract in
+[ECMAScript 2024](https://tc39.es/ecma262/2024/multipage/text-processing.html#sec-regexp.prototype-@@replace),
+observed with Node 26.13.0. Node 22.23.4 instead consults the `global` property
+for match/replace; own `flags` string hooks therefore have different traces
+and may produce different `lastIndex` effects on that older runtime. This is
+an intentional Node-version compatibility boundary, not universal V8 parity.
+`replaceAll` performs its global-flags preflight before input conversion, then
+the replacement algorithm reads flags again. Global empty matches advance by
+UTF-16 units or code points according to the converted `u`/`v` flags.
+
+A callable own `exec` supplies live array-like match objects; noncallable `exec`
+falls back to the compiled matcher. Replacement stages all result handles
+before calling replacers, retaining identity and observing later mutations.
+Length, position, captures, groups, and replacement values are converted in
+algorithm order. Substitution supports dollar escapes, full match, prefix,
+suffix, numbered captures, and named captures. Missing captures stay undefined
+in callback arguments and substitute empty text. Callback Promise results are
+not awaited. Raw thrown values retain their existing LPE error contract.
+
 Additional own properties are enumerable, mutable, and GC-traced. String
 conversion uses the regex literal and live string hooks. JSON serialization
 omits `lastIndex` and inherited methods: a fresh regex serializes as `{}`.
 Enumerable extras and own `toJSON` callbacks follow the ordinary serializer.
 This does not add prototype reflection, arbitrary accessors, JavaScript `this`
-binding, legacy `RegExp.prototype.compile`, the global constructor, or
-regex-taking overloads to existing string-pattern functions. It is not the full
+binding, legacy `RegExp.prototype.compile`, the global constructor, or symbol
+protocol customization. Other string-pattern functions are unchanged. It is not the full
 JavaScript RegExp object/prototype surface.
 
 `Runtime::call_host_callback` exposes the callback mode already used by JSON
@@ -342,7 +379,18 @@ LPE's existing returned-function application behavior. Ordinary `call_value`
 and `call_with_options` behavior is unchanged. The returned future may suspend
 while executing the callback itself; the API is not a synchronous executor.
 
-`tests/host_regexp.rs` and `tests/host_regexp_controls.rs` exercise the host
+`Runtime::own_callable(&value, key) -> Result<Option<Value>>` lets hosts inspect
+own callable properties on application objects, arrays, and typed RegExp values
+without copying noncallable payloads. It checks the existing forbidden-key
+policy, polls active controls, and charges a callable value and its owned
+payload before cloning it. It neither invokes hooks nor starts a control scope.
+Both an absent property and a present noncallable property return `None`; use
+`has_own` to distinguish an explicit shadow from an inherited-method fallback.
+Inherited methods and synthetic host-object methods are not returned. This is
+a Rust host accessor, not a new LPE builtin or a prototype/reflection interface.
+
+`tests/host_regexp.rs`, `tests/host_regexp_controls.rs`,
+`tests/host_regexp_string.rs`, and `tests/host_regexp_string_controls.rs` exercise the host
 surface separately from the existing string-pattern differential fixtures.
 
 Without opt-in controls, the historical checks remain between matches.

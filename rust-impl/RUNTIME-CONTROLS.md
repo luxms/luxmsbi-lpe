@@ -119,6 +119,15 @@ the existing non-awaiting Promise-result mode without resetting controls or
 changing ordinary function-call semantics. Host calls outside a controlled
 evaluation do not implicitly start a new control scope.
 
+Typed-regex string match/replacement reuses that same compiled matcher and
+control scope. Custom global exec loops, capture-list traversal, named-token
+scanning, and empty-match advancement checkpoint work/cancellation. Selected
+result fields are charged before copying; unused fields are not cloned.
+Custom array-like lengths never determine a preallocated vector capacity.
+Staged result identities, callback arguments, and live named-capture objects
+remain GC roots across callbacks. Output expansion and retained result slots
+share the intermediate budget; no additional user-visible size cap is added.
+
 The baseline engine also has a known UTF-16 edge case: variable-length
 lookbehind such as `(?<=\1(.*))$`, when started inside a surrogate pair, can
 underflow an internal capture range. This patch does not change that existing
