@@ -201,10 +201,11 @@ fn quote(text: &str) -> Result<String> {
 // Eligibility is read-only: no callbacks, mutations, or budget changes before
 // the immediate evaluator has validated every part of its enclosing plan.
 pub(crate) fn plain(rt: &Runtime, value: &Value) -> bool {
-    fn visit(rt: &Runtime, value: &Value, parents: &mut Vec<(bool, usize)>) -> bool {
+    fn visit(rt: &Runtime, value: &Value, parents: &mut Vec<(u8, usize)>) -> bool {
         let identity = match value {
-            Value::Array(id) => (true, *id),
-            Value::Object(id) => (false, *id),
+            Value::Array(id) => (0, *id),
+            Value::Object(id) => (1, *id),
+            Value::RegExp(id) => (2, *id),
             _ => return true,
         };
         if parents.len() >= 128 || parents.contains(&identity) {
@@ -214,7 +215,7 @@ pub(crate) fn plain(rt: &Runtime, value: &Value) -> bool {
             return false;
         }
         parents.push(identity);
-        let result = if identity.0 {
+        let result = if identity.0 == 0 {
             rt.borrow_array(value)
                 .is_ok_and(|values| values.iter().all(|value| visit(rt, value, parents)))
         } else {
@@ -310,7 +311,7 @@ pub(crate) fn stringify_plain(rt: &Runtime, value: &Value) -> Result<Value> {
                     }
                     self.append(rt, "]")?;
                 }
-                Value::Object(_) => {
+                Value::Object(_) | Value::RegExp(_) => {
                     self.append(rt, "{")?;
                     let values = rt.borrow_object(value)?;
                     let mut count = 0;
@@ -361,7 +362,7 @@ struct Serializer {
 
 struct SerializeFrame {
     value: Value,
-    identity: (bool, usize),
+    identity: (u8, usize),
     keys: std::vec::IntoIter<String>,
     count: usize,
     child_start: Option<usize>,
@@ -459,7 +460,9 @@ impl Serializer {
                     // callbacks that detach this value from its parent and collect.
                     let roots = rt.roots(&Json::Null, self.env);
                     roots.retain_task_value(&value);
-                    if matches!(value, Value::Object(_) | Value::Array(_)) || value.is_callable() {
+                    if matches!(value, Value::Object(_) | Value::Array(_) | Value::RegExp(_))
+                        || value.is_callable()
+                    {
                         let to_json = rt.get(&value, "toJSON");
                         if to_json.is_callable() {
                             rt.charge_intermediate(key.len())?;
@@ -519,15 +522,20 @@ impl Serializer {
                             return Err(Error::new("TypeError", "Streams cannot be serialized"))
                         }
                         Value::Date(_) => self.string(rt, &rt.to_string(&value))?,
-                        Value::Array(id) | Value::Object(id) => {
-                            let identity = (matches!(value, Value::Array(_)), *id);
+                        Value::Array(id) | Value::Object(id) | Value::RegExp(id) => {
+                            let kind = match value {
+                                Value::Array(_) => 0,
+                                Value::Object(_) => 1,
+                                _ => 2,
+                            };
+                            let identity = (kind, *id);
                             if frames.iter().any(|frame| frame.identity == identity) {
                                 return Err(Error::new(
                                     "TypeError",
                                     "Converting circular structure to JSON",
                                 ));
                             }
-                            self.append(rt, if identity.0 { "[" } else { "{" })?;
+                            self.append(rt, if identity.0 == 0 { "[" } else { "{" })?;
                             let keys = self.keys(rt, &value)?;
                             rt.charge_items::<SerializeFrame>(1)?;
                             frames.reserve_exact(1);
@@ -550,7 +558,7 @@ impl Serializer {
                 if let Some(start) = frame.child_start.take() {
                     if emitted {
                         frame.count += 1;
-                    } else if frame.identity.0 {
+                    } else if frame.identity.0 == 0 {
                         self.append(rt, "null")?;
                         frame.count += 1;
                     } else {
@@ -564,7 +572,7 @@ impl Serializer {
                         self.append(rt, ",")?;
                     }
                     self.newline(rt, depth)?;
-                    if !frame.identity.0 {
+                    if frame.identity.0 != 0 {
                         self.string(rt, &key)?;
                         self.append(rt, if self.gap.is_empty() { ":" } else { ": " })?;
                     }
@@ -573,7 +581,7 @@ impl Serializer {
                     if frame.count != 0 {
                         self.newline(rt, depth - 1)?;
                     }
-                    self.append(rt, if frame.identity.0 { "]" } else { "}" })?;
+                    self.append(rt, if frame.identity.0 == 0 { "]" } else { "}" })?;
                     frames.pop();
                     emitted = true;
                 }

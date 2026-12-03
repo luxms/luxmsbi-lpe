@@ -35,19 +35,33 @@ fn primitive(value: &Value) -> bool {
 impl Runtime {
     // Non-callable own properties shadow the inherited methods without needing
     // an owned copy of an otherwise unused payload.
-    fn string_hook(&self, value: &Value, key: &str) -> Option<Value> {
-        let callable = |value: &Value| value.is_callable().then(|| value.clone());
+    pub(super) fn string_hook(&self, value: &Value, key: &str) -> Result<Option<Value>> {
+        let callable = |value: &Value| {
+            if value.is_callable() {
+                self.charge_value(value)?;
+                Ok(Some(value.clone()))
+            } else {
+                Ok(None)
+            }
+        };
         match value {
+            Value::RegExp(id) => self
+                .regexps
+                .borrow(*id)
+                .and_then(|value| value.properties.get(key).map(callable))
+                .unwrap_or(Ok(None)),
             Value::Object(id) => self
                 .objects
                 .borrow(*id)
-                .and_then(|fields| fields.get(key).and_then(callable)),
+                .and_then(|fields| fields.get(key).map(callable))
+                .unwrap_or(Ok(None)),
             Value::Array(id) => self
                 .array_properties
                 .borrow()
                 .get(id)
-                .and_then(|fields| fields.get(key).and_then(callable)),
-            _ => None,
+                .and_then(|fields| fields.get(key).map(callable))
+                .unwrap_or(Ok(None)),
+            _ => Ok(None),
         }
     }
 
@@ -69,23 +83,24 @@ impl Runtime {
             loop {
                 if let Some(mut value) = next.take() {
                     self.tick()?;
-                    let roots = if matches!(value, Value::Object(_) | Value::Array(_)) {
-                        self.charge_items::<TaskRoots>(1)?;
-                        self.charge_items::<Weak<RefCell<TaskRoots>>>(1)?;
-                        let roots = self.roots(&Ast::Null, env);
-                        roots.retain_task_value(&value);
-                        Some(roots)
-                    } else {
-                        None
-                    };
+                    let roots =
+                        if matches!(value, Value::Object(_) | Value::Array(_) | Value::RegExp(_)) {
+                            self.charge_items::<TaskRoots>(1)?;
+                            self.charge_items::<Weak<RefCell<TaskRoots>>>(1)?;
+                            let roots = self.roots(&Ast::Null, env);
+                            roots.retain_task_value(&value);
+                            Some(roots)
+                        } else {
+                            None
+                        };
                     let mut join = false;
-                    if matches!(value, Value::Object(_) | Value::Array(_)) {
+                    if matches!(value, Value::Object(_) | Value::Array(_) | Value::RegExp(_)) {
                         let mut converted = None;
                         for method in ["toString", "valueOf"] {
                             self.tick()?;
                             // Read each method only after the previous callback.
                             let result = if self.has_own(&value, method) {
-                                let Some(hook) = self.string_hook(&value, method) else {
+                                let Some(hook) = self.string_hook(&value, method)? else {
                                     continue;
                                 };
                                 self.call_json_callback(hook, Vec::new(), env, options)
@@ -94,7 +109,7 @@ impl Runtime {
                                 continue;
                             } else if matches!(value, Value::Array(_)) {
                                 if self.has_own(&value, "join") {
-                                    if let Some(hook) = self.string_hook(&value, "join") {
+                                    if let Some(hook) = self.string_hook(&value, "join")? {
                                         self.call_json_callback(hook, Vec::new(), env, options)
                                             .await?
                                     } else {
@@ -104,6 +119,8 @@ impl Runtime {
                                     join = true;
                                     break;
                                 }
+                            } else if matches!(value, Value::RegExp(_)) {
+                                self.regexp_to_string(value.clone(), env, options).await?
                             } else {
                                 Value::String("[object Object]".into())
                             };

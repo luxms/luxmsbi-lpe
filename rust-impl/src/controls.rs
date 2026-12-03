@@ -281,6 +281,16 @@ impl Runtime {
         ) -> Result<()> {
             rt.control_checkpoint()?;
             match value {
+                Value::RegExp(id) => {
+                    let value = rt
+                        .regexps
+                        .borrow(*id)
+                        .ok_or_else(|| Error::new("InvalidHandle", "Expired RegExp"))?;
+                    for ch in value.compiled.display.chars() {
+                        rt.control_checkpoint()?;
+                        rt.append_units(out, ch.encode_utf16(&mut [0; 2]))?;
+                    }
+                }
                 Value::String(s) => {
                     // Count/encode in bounded chunks; no full temporary string.
                     for c in s.chars() {

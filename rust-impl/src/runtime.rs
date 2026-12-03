@@ -7,6 +7,8 @@ mod controls;
 mod immediate;
 #[path = "runtime_number.rs"]
 mod number;
+#[path = "runtime_regexp.rs"]
+mod regexp;
 #[path = "runtime_string.rs"]
 mod string;
 pub use controls::{ControlUsage, RuntimeControls, RuntimeLimits};
@@ -387,6 +389,7 @@ type ClosureBodies = smallvec::SmallVec<[(usize, Weak<Ast>); 8]>;
 pub struct Runtime {
     arrays: Arena<Vec<Value>>,
     objects: Arena<IndexMap<String, Value>>,
+    regexps: Arena<regexp::RegExpValue>,
     functions: Arena<Function>,
     closure_bodies: Rc<RefCell<ClosureBodies>>,
     envs: Arena<Environment>,
@@ -451,6 +454,7 @@ impl Runtime {
         Self {
             arrays: self.arrays.clone(),
             objects: self.objects.clone(),
+            regexps: self.regexps.clone(),
             functions: self.functions.clone(),
             closure_bodies: self.closure_bodies.clone(),
             envs: self.envs.clone(),
@@ -490,6 +494,7 @@ impl Runtime {
         let mut rt = Self {
             arrays: Arena::default(),
             objects: Arena::default(),
+            regexps: Arena::default(),
             functions: Arena::default(),
             closure_bodies: Rc::default(),
             envs: Arena::default(),
@@ -1484,6 +1489,11 @@ impl Runtime {
     }
     pub(crate) fn borrow_object(&self, value: &Value) -> Result<Ref<'_, IndexMap<String, Value>>> {
         match value {
+            Value::RegExp(id) => self
+                .regexps
+                .borrow(*id)
+                .map(|value| Ref::map(value, |value| &value.properties))
+                .ok_or_else(|| Error::new("InvalidHandle", "Expired RegExp")),
             Value::Object(id) => self
                 .objects
                 .borrow(*id)
@@ -1493,6 +1503,15 @@ impl Runtime {
     }
     pub fn object_values(&self, value: &Value) -> Result<IndexMap<String, Value>> {
         match value {
+            Value::RegExp(_) => {
+                let values = self.borrow_object(value)?;
+                self.charge_items::<(String, Value)>(values.len())?;
+                for (key, value) in values.iter() {
+                    self.charge_intermediate(key.len())?;
+                    self.charge_value(value)?;
+                }
+                Ok(values.clone())
+            }
             Value::Object(id) => self
                 .objects
                 .with(*id, |values| {
@@ -1555,6 +1574,23 @@ impl Runtime {
         }
     }
     pub fn get(&self, value: &Value, key: &str) -> Value {
+        if let Value::RegExp(id) = value {
+            return self
+                .regexps
+                .borrow(*id)
+                .map(|value| {
+                    if key == "lastIndex" {
+                        value.last_index.clone()
+                    } else {
+                        value
+                            .properties
+                            .get(key)
+                            .cloned()
+                            .unwrap_or(Value::Undefined)
+                    }
+                })
+                .unwrap_or(Value::Undefined);
+        }
         if self.is_json_object(value) {
             return match key {
                 "parse" => Value::Builtin("JSON.parse".into()),
@@ -1621,6 +1657,10 @@ impl Runtime {
                 || matches!(value, Value::Function(id) if self.is_special_function(*id))
         };
         match value {
+            Value::RegExp(id) => self
+                .regexps
+                .borrow(*id)
+                .is_some_and(|value| value.properties.get("then").is_some_and(special)),
             Value::Object(id) if *id != self.json_object => self
                 .objects
                 .borrow(*id)
@@ -1634,6 +1674,12 @@ impl Runtime {
         }
     }
     pub fn has_own(&self, value: &Value, key: &str) -> bool {
+        if let Value::RegExp(id) = value {
+            return self
+                .regexps
+                .borrow(*id)
+                .is_some_and(|value| key == "lastIndex" || value.properties.contains_key(key));
+        }
         if self.is_json_object(value) {
             return matches!(key, "parse" | "stringify");
         }
@@ -1668,6 +1714,9 @@ impl Runtime {
     pub fn set(&mut self, value: &Value, key: &str, new: Value) -> Result<Value> {
         crate::security::key(key)?;
         self.validate_value(&new)?;
+        if let Value::RegExp(id) = value {
+            return self.set_regexp_property(*id, key, new);
+        }
         if self.is_json_object(value)
             || !matches!(value, Value::Object(_) | Value::Array(_) | Value::Date(_))
         {
@@ -1772,6 +1821,20 @@ impl Runtime {
     }
     pub fn delete(&mut self, value: &Value, key: &str) -> Result<bool> {
         crate::security::key(key)?;
+        if let Value::RegExp(id) = value {
+            let mut value = self
+                .regexps
+                .get_mut(*id)
+                .ok_or_else(|| Error::new("InvalidHandle", "Expired RegExp"))?;
+            if key == "lastIndex" {
+                return Err(Error::new(
+                    "TypeError",
+                    "Cannot delete property 'lastIndex' of [object RegExp]",
+                ));
+            }
+            value.properties.shift_remove(key);
+            return Ok(true);
+        }
         if self.is_json_object(value)
             || !matches!(value, Value::Object(_) | Value::Array(_) | Value::Date(_))
         {
@@ -1808,6 +1871,15 @@ impl Runtime {
     }
     pub fn keys(&self, value: &Value) -> Vec<String> {
         match value {
+            Value::RegExp(id) => {
+                let mut keys: Vec<_> = self
+                    .regexps
+                    .borrow(*id)
+                    .map(|value| value.properties.keys().cloned().collect())
+                    .unwrap_or_default();
+                keys.sort_by_key(|key| array_index(key).map_or((1, 0), |index| (0, index)));
+                keys
+            }
             Value::Object(id) => {
                 let mut keys: Vec<String> = self
                     .objects
@@ -1886,6 +1958,11 @@ impl Runtime {
             Value::String(s) => s.clone(),
             Value::Utf16(s) => String::from_utf16_lossy(s),
             Value::Object(_) | Value::Stream(_) => "[object Object]".into(),
+            Value::RegExp(id) => self
+                .regexps
+                .borrow(*id)
+                .map(|value| value.compiled.display.to_string())
+                .unwrap_or_else(|| "undefined".into()),
             Value::Promise(_) => "[object Promise]".into(),
             Value::Array(id) => {
                 if !seen.insert(*id) {
@@ -1965,10 +2042,14 @@ impl Runtime {
             return self.to_number(a) == self.to_number(b);
         }
         match (a, b) {
-            (Value::String(_), Value::Array(_) | Value::Object(_) | Value::Date(_))
-            | (Value::Array(_) | Value::Object(_) | Value::Date(_), Value::String(_)) => {
-                self.to_string(a) == self.to_string(b)
-            }
+            (
+                Value::String(_),
+                Value::Array(_) | Value::Object(_) | Value::Date(_) | Value::RegExp(_),
+            )
+            | (
+                Value::Array(_) | Value::Object(_) | Value::Date(_) | Value::RegExp(_),
+                Value::String(_),
+            ) => self.to_string(a) == self.to_string(b),
             _ => false,
         }
     }
@@ -2111,6 +2192,18 @@ impl Runtime {
                 json!({"$lpe":"function"})
             }
             Value::Promise(_) => json!({}),
+            Value::RegExp(id) => {
+                if !seen.insert((2, *id)) {
+                    return Err(Error::new("TypeError", "Circular RegExp"));
+                }
+                let fields = self.borrow_object(value)?;
+                let output = fields
+                    .iter()
+                    .map(|(key, value)| Ok((key.clone(), self.json_inner(value, seen, depth + 1)?)))
+                    .collect::<Result<serde_json::Map<_, _>>>()?;
+                seen.remove(&(2, *id));
+                Json::Object(output)
+            }
             Value::Stream(_) => {
                 return Err(Error::new(
                     "TypeError",
@@ -2557,8 +2650,25 @@ impl Runtime {
         env: EnvId,
         options: &'a EvalOptions,
     ) -> LocalBoxFuture<'a, Result<Value>> {
+        self.call_host_callback(function, args, env, options)
+    }
+
+    /// Invoke an ordinary callback as native JavaScript would: retain returned
+    /// promises without awaiting them. Shares the caller's controls and roots;
+    /// ordinary call_value/call_with_options semantics are unchanged.
+    pub fn call_host_callback<'a>(
+        &'a mut self,
+        function: Value,
+        args: Vec<Value>,
+        env: EnvId,
+        options: &'a EvalOptions,
+    ) -> LocalBoxFuture<'a, Result<Value>> {
         Box::pin(async move {
             let mut task = self.task(&Ast::Null, env);
+            task.retain_task_value(&function);
+            for value in &args {
+                task.retain_task_value(value);
+            }
             task.preserve_promises = Rc::new(Cell::new(true));
             task.call_with_options(function, args, env, options).await
         })
@@ -3092,6 +3202,11 @@ impl Runtime {
         options: &'a EvalOptions,
     ) -> LocalBoxFuture<'a, Result<Value>> {
         Box::pin(async move {
+            if matches!(receiver, Value::RegExp(_)) {
+                return self
+                    .call_regexp_method(receiver, name, args, env, options)
+                    .await;
+            }
             let custom = self.safe_get(&receiver, name)?;
             if custom.is_callable() {
                 return self.call_with_options(custom, args, env, options).await;
@@ -3148,6 +3263,7 @@ impl Runtime {
     pub fn collect_garbage(&mut self, roots: &[Value]) {
         let mut arrays = HashSet::new();
         let mut objects = HashSet::new();
+        let mut regexps = HashSet::new();
         let mut functions = HashSet::new();
         let mut envs = HashSet::new();
         let mut literals = HashSet::new();
@@ -3186,6 +3302,20 @@ impl Runtime {
             }
             if let Some(value) = values.pop() {
                 match value {
+                    Value::RegExp(id) if regexps.insert(id) => {
+                        if let Some(value) = self.regexps.borrow(id) {
+                            if is_heap_reference(&value.last_index) {
+                                values.push(value.last_index.clone());
+                            }
+                            values.extend(
+                                value
+                                    .properties
+                                    .values()
+                                    .filter(|value| is_heap_reference(value))
+                                    .cloned(),
+                            );
+                        }
+                    }
                     Value::Stream(id) if streams.insert(id) => {
                         if let Some(stream) = self.streams.get(id) {
                             values.push(stream.value.clone());
@@ -3260,6 +3390,7 @@ impl Runtime {
         }
         self.arrays.sweep(&arrays);
         self.objects.sweep(&objects);
+        self.regexps.sweep(&regexps);
         self.functions.sweep(&functions);
         self.envs.sweep(&envs);
         self.literals.sweep(&literals);
@@ -3301,6 +3432,7 @@ impl Runtime {
     pub fn live_allocations(&self) -> usize {
         self.arrays.live_len()
             + self.objects.live_len()
+            + self.regexps.live_len()
             + self.functions.live_len()
             + self.envs.live_len()
             + self.literals.live_len()
@@ -3314,6 +3446,7 @@ fn is_heap_reference(value: &Value) -> bool {
         value,
         Value::Array(_)
             | Value::Object(_)
+            | Value::RegExp(_)
             | Value::Function(_)
             | Value::Promise(_)
             | Value::Stream(_)

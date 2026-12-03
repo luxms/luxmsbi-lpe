@@ -189,7 +189,7 @@ async fn quote_value(
     options: &EvalOptions,
 ) -> Result<Value> {
     let value = rt.ast_value(ast)?;
-    if matches!(value, Value::Object(_) | Value::Array(_)) {
+    if matches!(value, Value::Object(_) | Value::Array(_) | Value::RegExp(_)) {
         rt.coerce_string_in(value, env, options).await
     } else {
         // Primitive quoting must retain the optimized evaluator's step/depth contract.
@@ -236,7 +236,9 @@ async fn sequence(
 
 fn compare(rt: &Runtime, op: &str, a: &Value, b: &Value) -> bool {
     let primitive = |v: &Value| match v {
-        Value::Array(_) | Value::Object(_) => rt.string_from_utf16(rt.to_utf16(v)),
+        Value::Array(_) | Value::Object(_) | Value::RegExp(_) => {
+            rt.string_from_utf16(rt.to_utf16(v))
+        }
         _ => v.clone(),
     };
     let (a, b) = (primitive(a), primitive(b));
