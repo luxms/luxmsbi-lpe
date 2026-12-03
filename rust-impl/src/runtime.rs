@@ -9,6 +9,8 @@ mod immediate;
 mod number;
 #[path = "runtime_primitive.rs"]
 mod primitive;
+#[path = "runtime_property.rs"]
+mod property;
 #[path = "runtime_regexp.rs"]
 mod regexp;
 #[path = "runtime_regexp_string.rs"]

@@ -1,4 +1,6 @@
-use lpe::{parse, Error, EvalOptions, PrimitiveHint, Runtime, Value};
+use lpe::{
+    parse, Error, EvalOptions, PrimitiveHint, Runtime, RuntimeControls, RuntimeLimits, Value,
+};
 
 fn main() -> lpe::Result<()> {
     let mut runtime = Runtime::new();
@@ -98,6 +100,13 @@ fn main() -> lpe::Result<()> {
         ))?,
         Value::Number(7.0)
     );
+
+    runtime.set_controls(Some(RuntimeControls::new(RuntimeLimits::default())))?;
+    runtime.register_sync_host("readIndex", |runtime, values| {
+        runtime.get_checked(&values[0], "0")
+    });
+    assert_eq!(runtime.eval("readIndex([42])")?, Value::Number(42.0));
+    runtime.set_controls(None)?;
 
     // Values kept by the host must be passed as roots at collection boundaries.
     runtime.collect_garbage(&[result]);

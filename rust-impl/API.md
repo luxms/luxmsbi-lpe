@@ -389,6 +389,20 @@ Both an absent property and a present noncallable property return `None`; use
 Inherited methods and synthetic host-object methods are not returned. This is
 a Rust host accessor, not a new LPE builtin or a prototype/reflection interface.
 
+`Runtime::get_checked(&value, key) -> Result<Value>` reads the same values as
+`get`, with forbidden-key validation and the active evaluation's controls.
+It borrows object fields, array slots/properties, and RegExp fields, then charges
+owned strings, UTF-16 units, and builtin/special names before copying them.
+Arena handles remain shallow: their contents are neither copied nor traversed.
+Synthetic JSON methods, callable names, string lengths, and UTF-16 indexed
+characters preserve `get` results. Key bytes and UTF-16 units scanned in UTF-8
+strings have cooperative work checkpoints. Generated strings/characters are
+charged for their actual owned payload; stack values and shared handles require
+no payload allocation. No callbacks are invoked and no control scope is started
+or reset. Without an active scope, only the forbidden-key check is added to
+`get`. The existing unchecked `get` API and its callers are unchanged. This host
+accessor is not the interpreter's broader `safe_get` policy or a new LPE builtin.
+
 `tests/host_regexp.rs`, `tests/host_regexp_controls.rs`,
 `tests/host_regexp_string.rs`, and `tests/host_regexp_string_controls.rs` exercise the host
 surface separately from the existing string-pattern differential fixtures.
