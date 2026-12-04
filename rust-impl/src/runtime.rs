@@ -27,7 +27,7 @@ use indexmap::IndexMap;
 use serde_json::{json, Value as Json};
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     rc::{Rc, Weak},
     sync::{
@@ -372,12 +372,31 @@ struct TaskRoots {
     literals: Vec<usize>,
 }
 
+type HostRootRegistry = RefCell<BTreeMap<usize, Weak<RefCell<TaskRoots>>>>;
+
 // Active synchronous frames only need roots, not a complete runtime facade.
 pub(crate) struct RootGuard(Rc<RefCell<TaskRoots>>);
 impl RootGuard {
     pub(crate) fn retain_task_value(&self, value: &Value) {
         if is_heap_reference(value) {
             self.0.borrow_mut().values.push(value.clone());
+        }
+    }
+}
+
+/// Keeps a value alive across evaluations and explicit garbage collection.
+/// Dropping this guard releases the root. It does not keep its runtime alive.
+#[must_use = "Dropping the guard releases the value root"]
+pub struct ValueRoot {
+    root: RootGuard,
+    registry: Weak<HostRootRegistry>,
+}
+
+impl Drop for ValueRoot {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            let key = Rc::as_ptr(&self.root.0) as usize;
+            registry.borrow_mut().remove(&key);
         }
     }
 }
@@ -391,8 +410,9 @@ impl Drop for DepthGuard {
 
 type ClosureBodies = smallvec::SmallVec<[(usize, Weak<Ast>); 8]>;
 
-/// Values belong to this runtime. Retain values across collect_garbage by passing
-/// them as roots; environment bindings and registered functions are rooted automatically.
+/// Values belong to this runtime. Retain values across collect_garbage with
+/// root_value or explicit roots; environment bindings and registered functions
+/// are rooted automatically.
 pub struct Runtime {
     arrays: Arena<Vec<Value>>,
     objects: Arena<IndexMap<String, Value>>,
@@ -413,6 +433,7 @@ pub struct Runtime {
     streams: Arena<streams::StreamState>,
     preserve_promises: Rc<Cell<bool>>,
     tasks: Rc<RefCell<Vec<Weak<RefCell<TaskRoots>>>>>,
+    host_roots: Rc<HostRootRegistry>,
     task_roots: Option<Rc<RefCell<TaskRoots>>>,
     syntax_roots: ast::SyntaxRoots,
     active_syntax: ast::ActiveSyntax,
@@ -433,6 +454,64 @@ impl Default for Runtime {
 }
 
 impl Runtime {
+    /// Retain a value from this runtime without exposing an environment binding.
+    /// Validates the direct handle, not its transitive graph. Owned payloads and
+    /// root storage share active evaluation controls and are charged before
+    /// allocation. Does not start or reset a control scope.
+    pub fn root_value(&self, value: &Value) -> Result<ValueRoot> {
+        self.control_checkpoint()?;
+        if self.cancelled.load(Ordering::Relaxed) {
+            let error = Error::new("Cancelled", "Evaluation cancelled");
+            return Err(self
+                .control
+                .borrow()
+                .as_ref()
+                .map_or(error.clone(), |control| control.fail(error)));
+        }
+        let valid = match value {
+            Value::Array(id) => self.arrays.with(*id, |_| ()).is_some(),
+            Value::Object(id) => self.objects.with(*id, |_| ()).is_some(),
+            Value::RegExp(id) => self.regexps.with(*id, |_| ()).is_some(),
+            Value::Function(id) => self.functions.with(*id, |_| ()).is_some(),
+            Value::Promise(id) => self
+                .promises
+                .arena()
+                .and_then(|arena| arena.with(*id, |_| ()))
+                .is_some(),
+            Value::Stream(id) => self.streams.with(*id, |_| ()).is_some(),
+            _ => true,
+        };
+        if !valid {
+            return Err(Error::new("InvalidHandle", "Expired value handle"));
+        }
+        self.validate_value(value)?;
+        self.charge_items::<ValueRoot>(1)?;
+        self.charge_intermediate(
+            std::mem::size_of::<RefCell<TaskRoots>>() + 2 * std::mem::size_of::<usize>(),
+        )?;
+        // Account logical map entries, independent of allocator-specific nodes.
+        self.charge_items::<(usize, Weak<RefCell<TaskRoots>>)>(1)?;
+        match value {
+            Value::Builtin(name) | Value::Special(name) => {
+                self.charge_intermediate(name.len())?;
+            }
+            _ => self.charge_owned_payload(value)?,
+        }
+        let root = RootGuard(Rc::new(RefCell::new(TaskRoots {
+            values: smallvec::smallvec![value.clone()],
+            env: self.global_env(),
+            ..TaskRoots::default()
+        })));
+        let key = Rc::as_ptr(&root.0) as usize;
+        self.host_roots
+            .borrow_mut()
+            .insert(key, Rc::downgrade(&root.0));
+        Ok(ValueRoot {
+            root,
+            registry: Rc::downgrade(&self.host_roots),
+        })
+    }
+
     // Each suspended branch owns a facade. Arena borrows end inside synchronous
     // methods, so futures never share a mutable Runtime reference or a RefMut.
     pub(crate) fn roots(&self, ast: &Ast, env: EnvId) -> RootGuard {
@@ -478,6 +557,7 @@ impl Runtime {
             streams: self.streams.clone(),
             preserve_promises: self.preserve_promises.clone(),
             tasks: self.tasks.clone(),
+            host_roots: self.host_roots.clone(),
             task_roots: Some(roots),
             syntax_roots: Rc::default(),
             active_syntax: Rc::new(RefCell::new(self.active_syntax.borrow().clone())),
@@ -515,6 +595,7 @@ impl Runtime {
             streams: Arena::default(),
             preserve_promises: Rc::new(Cell::new(false)),
             tasks: Rc::default(),
+            host_roots: Rc::default(),
             task_roots: None,
             syntax_roots: Rc::default(),
             active_syntax: Rc::default(),
@@ -1814,6 +1895,108 @@ impl Runtime {
         }
         Ok(new)
     }
+    /// Insert one value with default Array.splice(index, 0, value) semantics.
+    /// The caller handles any own splice override. Slots are moved, not cloned;
+    /// all control checks precede mutation and run without an arena borrow.
+    pub fn insert_array(&mut self, array: &Value, index: usize, value: Value) -> Result<()> {
+        let checkpoint = || {
+            self.control_checkpoint()?;
+            if self.cancelled.load(Ordering::Relaxed) {
+                let error = Error::new("Cancelled", "Evaluation cancelled");
+                return Err(self
+                    .control
+                    .borrow()
+                    .as_ref()
+                    .map_or(error.clone(), |control| control.fail(error)));
+            }
+            Ok(())
+        };
+        checkpoint()?;
+        let Value::Array(id) = array else {
+            return Err(Error::new("TypeError", "Expected array"));
+        };
+        let (len, capacity) = self
+            .arrays
+            .with(*id, |values| (values.len(), values.capacity()))
+            .ok_or_else(|| Error::new("InvalidHandle", "Expired array"))?;
+        let valid = match &value {
+            Value::Array(id) => self.arrays.with(*id, |_| ()).is_some(),
+            Value::Object(id) => self.objects.with(*id, |_| ()).is_some(),
+            Value::RegExp(id) => self.regexps.with(*id, |_| ()).is_some(),
+            Value::Function(id) => self.functions.with(*id, |_| ()).is_some(),
+            Value::Promise(id) => self
+                .promises
+                .arena()
+                .and_then(|arena| arena.with(*id, |_| ()))
+                .is_some(),
+            Value::Stream(id) => self.streams.with(*id, |_| ()).is_some(),
+            _ => true,
+        };
+        if !valid {
+            return Err(Error::new("InvalidHandle", "Expired value handle"));
+        }
+        self.validate_value(&value)?;
+        let index = index.min(len);
+        let new_len = len
+            .checked_add(1)
+            .filter(|len| *len <= u32::MAX as usize)
+            .ok_or_else(|| Error::new("RangeError", "Invalid array length"))?;
+        let new_capacity = if new_len > capacity {
+            capacity
+                .checked_mul(2)
+                .filter(|capacity| *capacity <= u32::MAX as usize)
+                .unwrap_or(new_len)
+                .max(new_len)
+        } else {
+            capacity
+        };
+        let (hole_count, hole_capacity) = if index < len {
+            self.array_holes
+                .borrow()
+                .get(id)
+                .filter(|holes| !holes.is_empty())
+                .map_or((0, 0), |holes| (holes.len(), holes.capacity()))
+        } else {
+            (0, 0)
+        };
+        let moved_slots = (len - index).max(if new_capacity > capacity { len } else { 0 });
+        for _ in 0..moved_slots {
+            checkpoint()?;
+        }
+        // HashSet iteration scans its backing table, including empty buckets.
+        for _ in 0..hole_capacity {
+            checkpoint()?;
+        }
+        self.charge_items::<Value>(new_capacity - capacity)?;
+        self.charge_items::<usize>(hole_count)?;
+        let mut shifted_holes = Vec::new();
+        if hole_count != 0 {
+            shifted_holes
+                .try_reserve_exact(hole_count)
+                .map_err(|_| self.control_limit("Array insertion allocation limit exceeded"))?;
+            let holes = self.array_holes.borrow();
+            for &hole in holes.get(id).expect("existing sparse array") {
+                shifted_holes.push(hole + usize::from(hole >= index));
+            }
+        }
+        let mut values = self
+            .arrays
+            .get_mut(*id)
+            .ok_or_else(|| Error::new("InvalidHandle", "Expired array"))?;
+        if new_capacity > capacity && values.try_reserve_exact(new_capacity - len).is_err() {
+            drop(values);
+            return Err(self.control_limit("Array insertion allocation limit exceeded"));
+        }
+        values.insert(index, value);
+        if hole_count != 0 {
+            let mut holes = self.array_holes.borrow_mut();
+            let holes = holes.get_mut(id).expect("existing sparse array");
+            holes.clear();
+            holes.extend(shifted_holes);
+        }
+        Ok(())
+    }
+
     pub fn replace_array(&mut self, value: &Value, values: Vec<Value>) -> Result<()> {
         if let Value::Array(id) = value {
             *self
@@ -3292,7 +3475,8 @@ impl Runtime {
             ))
         })
     }
-    /// Collect unreachable arena objects. External values must be supplied as roots.
+    /// Collect unreachable arena objects. External values must have a ValueRoot
+    /// guard or be supplied as explicit roots.
     pub fn collect_garbage(&mut self, roots: &[Value]) {
         let mut arrays = HashSet::new();
         let mut objects = HashSet::new();
@@ -3307,7 +3491,13 @@ impl Runtime {
         self.tasks
             .borrow_mut()
             .retain(|task| task.strong_count() > 0);
-        for task in self.tasks.borrow().iter().filter_map(Weak::upgrade) {
+        for task in self
+            .tasks
+            .borrow()
+            .iter()
+            .chain(self.host_roots.borrow().values())
+            .filter_map(Weak::upgrade)
+        {
             let task = task.borrow();
             values.extend(task.values.clone());
             environments.push(task.env);
