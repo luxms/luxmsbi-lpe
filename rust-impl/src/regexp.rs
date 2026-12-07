@@ -41,7 +41,7 @@ pub(crate) struct RegExp {
     unicode: bool,
     pub global: bool,
     pub indices: bool,
-    sticky: bool,
+    pub sticky: bool,
 }
 
 impl RegExp {

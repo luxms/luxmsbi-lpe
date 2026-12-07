@@ -122,6 +122,7 @@ fn primitive(rt: &Runtime, value: &Value, numeric_hint: bool) -> Value {
         Value::Date(n) if numeric_hint => Value::Number(*n as f64),
         Value::Array(_)
         | Value::Object(_)
+        | Value::RegExp(_)
         | Value::Date(_)
         | Value::Promise(_)
         | Value::Stream(_) => rt.string_from_utf16(rt.to_utf16(value)),
@@ -207,6 +208,7 @@ fn class_name(value: &Value) -> &'static str {
         Value::String(_) | Value::Utf16(_) => "String",
         Value::Array(_) => "Array",
         Value::Object(_) => "Object",
+        Value::RegExp(_) => "RegExp",
         Value::Stream(_) => "Object",
         Value::Date(_) => "Date",
         Value::Promise(_) => "Promise",
@@ -222,6 +224,7 @@ fn instance_of(value: &Value, constructor: &Value) -> Result<bool> {
                 value,
                 Value::Array(_)
                     | Value::Object(_)
+                    | Value::RegExp(_)
                     | Value::Date(_)
                     | Value::Promise(_)
                     | Value::Stream(_)
@@ -250,7 +253,7 @@ fn json_value<'a>(
     rt: &'a mut Runtime,
     mut value: Value,
     key: String,
-    parents: &'a mut Vec<(bool, usize)>,
+    parents: &'a mut Vec<(u8, usize)>,
 ) -> LocalBoxFuture<'a, Result<Option<serde_json::Value>>> {
     async move {
         use serde_json::Value as J;
@@ -260,7 +263,11 @@ fn json_value<'a>(
         }
         if matches!(
             value,
-            Value::Array(_) | Value::Object(_) | Value::Date(_) | Value::Promise(_)
+            Value::Array(_)
+                | Value::Object(_)
+                | Value::RegExp(_)
+                | Value::Date(_)
+                | Value::Promise(_)
         ) || value.is_callable()
         {
             let method = rt.get(&value, "toJSON");
@@ -294,8 +301,13 @@ fn json_value<'a>(
                 Some(date) => J::String(date.to_rfc3339_opts(SecondsFormat::Millis, true)),
                 None => J::Null,
             },
-            Value::Array(id) | Value::Object(id) => {
-                let key = (matches!(value, Value::Array(_)), *id);
+            Value::Array(id) | Value::Object(id) | Value::RegExp(id) => {
+                let kind = match value {
+                    Value::Array(_) => 0,
+                    Value::Object(_) => 1,
+                    _ => 2,
+                };
+                let key = (kind, *id);
                 if parents.contains(&key) {
                     return Err(Error::new(
                         "TypeError",
@@ -303,7 +315,7 @@ fn json_value<'a>(
                     ));
                 }
                 parents.push(key);
-                let result = if key.0 {
+                let result = if key.0 == 0 {
                     let mut values = Vec::new();
                     let length = rt.array_values(&value)?.len();
                     rt.charge_items::<J>(length)?;
@@ -782,6 +794,77 @@ fn decode_units(text: &str, base: u32) -> Vec<u16> {
     units
 }
 
+pub(crate) fn regexp_match_value(
+    rt: &mut Runtime,
+    text: &[u16],
+    found: &regress::Match,
+    indices: bool,
+) -> Result<Value> {
+    let mut capture_values = Vec::new();
+    let mut index_values = Vec::new();
+    for capture in found.groups() {
+        rt.tick()?;
+        rt.charge_items::<Value>(1)?;
+        capture_values.push(match &capture {
+            Some(range) => rt.copy_units_value(&text[range.clone()])?,
+            None => Value::Undefined,
+        });
+        if indices {
+            rt.charge_items::<Value>(3)?;
+            index_values.push(match capture {
+                Some(range) => rt.array(vec![
+                    Value::Number(range.start as f64),
+                    Value::Number(range.end as f64),
+                ]),
+                None => Value::Undefined,
+            });
+        }
+    }
+    let mut groups = IndexMap::new();
+    let mut group_indices = IndexMap::new();
+    for (index, name) in found.capture_group_names().iter().enumerate() {
+        rt.tick()?;
+        if name.is_empty() {
+            continue;
+        }
+        let value = &capture_values[index + 1];
+        // Disjoint duplicate names use the participating capture and retain
+        // identity with the corresponding numbered indices array.
+        if !groups.contains_key(name.as_ref()) || !matches!(value, Value::Undefined) {
+            rt.charge_value(value)?;
+            rt.charge_intermediate(name.len())?;
+            rt.charge_items::<(String, Value)>(1)?;
+            groups.insert(name.to_string(), value.clone());
+            if indices {
+                rt.charge_intermediate(name.len())?;
+                rt.charge_value(&index_values[index + 1])?;
+                rt.charge_items::<(String, Value)>(1)?;
+                group_indices.insert(name.to_string(), index_values[index + 1].clone());
+            }
+        }
+    }
+    let result = rt.array(capture_values);
+    rt.set(&result, "index", Value::Number(found.start() as f64))?;
+    rt.set(&result, "input", rt.copy_units_value(text)?)?;
+    let groups = if groups.is_empty() {
+        Value::Undefined
+    } else {
+        rt.object(groups)
+    };
+    rt.set(&result, "groups", groups)?;
+    if indices {
+        let indices = rt.array(index_values);
+        let groups = if group_indices.is_empty() {
+            Value::Undefined
+        } else {
+            rt.object(group_indices)
+        };
+        rt.set(&indices, "groups", groups)?;
+        rt.set(&result, "indices", indices)?;
+    }
+    Ok(result)
+}
+
 fn regex_match(
     rt: &mut Runtime,
     text: &[u16],
@@ -818,65 +901,7 @@ fn regex_match(
             rt.charge_items::<Value>(1)?;
             values.push(rt.copy_units_value(&text[found.range()])?);
         } else {
-            let mut capture_values = Vec::new();
-            let mut index_values = Vec::new();
-            for capture in found.groups() {
-                rt.tick()?;
-                rt.charge_items::<Value>(1)?;
-                capture_values.push(match &capture {
-                    Some(range) => rt.copy_units_value(&text[range.clone()])?,
-                    None => Value::Undefined,
-                });
-                if regex.indices {
-                    rt.charge_items::<Value>(3)?;
-                    index_values.push(match capture {
-                        Some(range) => rt.array(vec![
-                            Value::Number(range.start as f64),
-                            Value::Number(range.end as f64),
-                        ]),
-                        None => Value::Undefined,
-                    });
-                }
-            }
-            let mut groups = IndexMap::new();
-            let mut group_indices = IndexMap::new();
-            for (index, name) in found.capture_group_names().iter().enumerate() {
-                rt.tick()?;
-                if name.is_empty() {
-                    continue;
-                }
-                let value = &capture_values[index + 1];
-                // Duplicate names may occur in disjoint alternatives. Retain the
-                // participating capture and share the numbered indices array.
-                if !groups.contains_key(name.as_ref()) || !matches!(value, Value::Undefined) {
-                    rt.charge_value(value)?;
-                    rt.charge_intermediate(name.len())?;
-                    groups.insert(name.to_string(), value.clone());
-                    if regex.indices {
-                        group_indices.insert(name.to_string(), index_values[index + 1].clone());
-                    }
-                }
-            }
-            let result = rt.array(capture_values);
-            rt.set(&result, "index", Value::Number(found.start() as f64))?;
-            rt.set(&result, "input", rt.copy_units_value(text)?)?;
-            let groups = if groups.is_empty() {
-                Value::Undefined
-            } else {
-                rt.object(groups)
-            };
-            rt.set(&result, "groups", groups)?;
-            if regex.indices {
-                let indices = rt.array(index_values);
-                let groups = if group_indices.is_empty() {
-                    Value::Undefined
-                } else {
-                    rt.object(group_indices)
-                };
-                rt.set(&indices, "groups", groups)?;
-                rt.set(&result, "indices", indices)?;
-            }
-            return Ok(result);
+            return regexp_match_value(rt, text, &found, regex.indices);
         }
         offset = found.end();
         if found.start() == found.end() {
@@ -1064,12 +1089,17 @@ pub fn call_sync(rt: &mut Runtime, name: &str, args: &[Value]) -> Result<Option<
         "list?" | "isArray" => Value::Bool(matches!(a, Value::Array(_))),
         "hash?" | "isHash" => Value::Bool(matches!(
             a,
-            Value::Object(_) | Value::Date(_) | Value::Promise(_) | Value::Stream(_)
+            Value::Object(_)
+                | Value::RegExp(_)
+                | Value::Date(_)
+                | Value::Promise(_)
+                | Value::Stream(_)
         )),
         "obj?" | "isObj" => Value::Bool(matches!(
             a,
             Value::Array(_)
                 | Value::Object(_)
+                | Value::RegExp(_)
                 | Value::Date(_)
                 | Value::Promise(_)
                 | Value::Stream(_)

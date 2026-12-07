@@ -312,14 +312,14 @@ dependencies, and operations on disposed streams report errors.
 
 ### Host-specific exclusions
 
-Exclude arbitrary JavaScript execution, native `RegExp()`/JS RegExp objects,
+Exclude arbitrary JavaScript execution, the global JavaScript `RegExp()` constructor,
 JS prototype/reflection machinery, and arbitrary JavaScript host objects. These
 are JavaScript-runtime features, not all literally V8-specific. Record exact
 affected APIs and overloads in the coverage matrix; do not drop portable LPE
 behavior just because its JavaScript implementation uses native APIs.
 
 The concrete runtime exclusions include native constructors (`new`, `Array`,
-`Object`, `Date`), `RegExp` objects, native `console`/`JSON` objects, and JS receiver
+`Object`, `Date`, `RegExp`), native `console`/`JSON` objects, and arbitrary JS receiver
 dispatch (`invoke`, `_call_obj_meth_`, `_get_obj_meth_`, `~>`). Their source-test
 exclusions are reviewed individually in `fixtures/scope.json`; neighboring
 parser tests are not excluded. See [API.md](API.md#explicit-exclusions) for the
@@ -333,8 +333,14 @@ portable equivalents and the separate documentation-only exclusions.
 - Preserve datetime functions using native Rust code instead of requiring JS
   `Date` objects.
 - Preserve string-pattern functions such as `words` and `re_match`; test their
-  pattern/flag semantics using `regress`. Overloads
-  accepting or returning actual JS RegExp objects are excluded.
+  pattern/flag semantics using `regress`. Hosts can also create typed regex
+  values with `Runtime::regexp`; safe own-property access, mutable `lastIndex`,
+  `invoke` methods, String/JSON conversion and GC are supported without exposing
+  a global constructor. Typed regexes also work with string `match`, `replace`,
+  and `replaceAll` methods and global `replace`/`replaceAll`. Their converted
+  flags behavior follows Node 26, with the Node 22 difference documented in
+  [API.md](API.md). Other string-pattern overloads and arbitrary JS prototype
+  APIs are not implied by this host API.
 
 ### Documentation remains JS/V8-only
 

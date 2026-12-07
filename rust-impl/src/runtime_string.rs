@@ -33,21 +33,62 @@ fn primitive(value: &Value) -> bool {
 }
 
 impl Runtime {
+    /// Borrow-check an application object's own property and copy it only when
+    /// callable. Missing and noncallable properties both return None; use
+    /// has_own to distinguish a shadow from an inherited-method fallback.
+    /// Does not invoke hooks, expose prototypes, or start a control scope.
+    pub fn own_callable(&self, value: &Value, key: &str) -> Result<Option<Value>> {
+        self.control_checkpoint()?;
+        crate::security::key(key)?;
+        self.string_hook(value, key)
+    }
+
     // Non-callable own properties shadow the inherited methods without needing
     // an owned copy of an otherwise unused payload.
-    fn string_hook(&self, value: &Value, key: &str) -> Option<Value> {
-        let callable = |value: &Value| value.is_callable().then(|| value.clone());
+    pub(super) fn string_hook(&self, value: &Value, key: &str) -> Result<Option<Value>> {
+        let callable = |value: &Value| {
+            if value.is_callable() {
+                self.charge_value(value)?;
+                if let Value::Builtin(name) | Value::Special(name) = value {
+                    self.charge_intermediate(name.len())?;
+                }
+                Ok(Some(value.clone()))
+            } else {
+                Ok(None)
+            }
+        };
         match value {
+            Value::RegExp(id) => self
+                .regexps
+                .borrow(*id)
+                .and_then(|value| {
+                    if key == "lastIndex" {
+                        Some(callable(&value.last_index))
+                    } else {
+                        value.properties.get(key).map(callable)
+                    }
+                })
+                .unwrap_or(Ok(None)),
             Value::Object(id) => self
                 .objects
                 .borrow(*id)
-                .and_then(|fields| fields.get(key).and_then(callable)),
-            Value::Array(id) => self
-                .array_properties
-                .borrow()
-                .get(id)
-                .and_then(|fields| fields.get(key).and_then(callable)),
-            _ => None,
+                .and_then(|fields| fields.get(key).map(callable))
+                .unwrap_or(Ok(None)),
+            Value::Array(id) => {
+                if let Some(index) = array_index(key) {
+                    self.arrays
+                        .borrow(*id)
+                        .and_then(|values| values.get(index).map(callable))
+                        .unwrap_or(Ok(None))
+                } else {
+                    self.array_properties
+                        .borrow()
+                        .get(id)
+                        .and_then(|fields| fields.get(key).map(callable))
+                        .unwrap_or(Ok(None))
+                }
+            }
+            _ => Ok(None),
         }
     }
 
@@ -60,6 +101,25 @@ impl Runtime {
         env: EnvId,
         options: &'a EvalOptions,
     ) -> LocalBoxFuture<'a, Result<Value>> {
+        self.coerce_string_impl(value, false, env, options)
+    }
+
+    pub(super) fn coerce_default_array_join_in<'a>(
+        &'a mut self,
+        value: Value,
+        env: EnvId,
+        options: &'a EvalOptions,
+    ) -> LocalBoxFuture<'a, Result<Value>> {
+        self.coerce_string_impl(value, true, env, options)
+    }
+
+    fn coerce_string_impl<'a>(
+        &'a mut self,
+        value: Value,
+        mut default_array_join: bool,
+        env: EnvId,
+        options: &'a EvalOptions,
+    ) -> LocalBoxFuture<'a, Result<Value>> {
         Box::pin(async move {
             let _depth = self.enter_call(options)?;
             self.validate_value(&value)?;
@@ -69,23 +129,26 @@ impl Runtime {
             loop {
                 if let Some(mut value) = next.take() {
                     self.tick()?;
-                    let roots = if matches!(value, Value::Object(_) | Value::Array(_)) {
-                        self.charge_items::<TaskRoots>(1)?;
-                        self.charge_items::<Weak<RefCell<TaskRoots>>>(1)?;
-                        let roots = self.roots(&Ast::Null, env);
-                        roots.retain_task_value(&value);
-                        Some(roots)
-                    } else {
-                        None
-                    };
-                    let mut join = false;
-                    if matches!(value, Value::Object(_) | Value::Array(_)) {
+                    let roots =
+                        if matches!(value, Value::Object(_) | Value::Array(_) | Value::RegExp(_)) {
+                            self.charge_items::<TaskRoots>(1)?;
+                            self.charge_items::<Weak<RefCell<TaskRoots>>>(1)?;
+                            let roots = self.roots(&Ast::Null, env);
+                            roots.retain_task_value(&value);
+                            Some(roots)
+                        } else {
+                            None
+                        };
+                    let mut join = std::mem::take(&mut default_array_join);
+                    if !join
+                        && matches!(value, Value::Object(_) | Value::Array(_) | Value::RegExp(_))
+                    {
                         let mut converted = None;
                         for method in ["toString", "valueOf"] {
                             self.tick()?;
                             // Read each method only after the previous callback.
                             let result = if self.has_own(&value, method) {
-                                let Some(hook) = self.string_hook(&value, method) else {
+                                let Some(hook) = self.string_hook(&value, method)? else {
                                     continue;
                                 };
                                 self.call_json_callback(hook, Vec::new(), env, options)
@@ -94,7 +157,7 @@ impl Runtime {
                                 continue;
                             } else if matches!(value, Value::Array(_)) {
                                 if self.has_own(&value, "join") {
-                                    if let Some(hook) = self.string_hook(&value, "join") {
+                                    if let Some(hook) = self.string_hook(&value, "join")? {
                                         self.call_json_callback(hook, Vec::new(), env, options)
                                             .await?
                                     } else {
@@ -104,6 +167,8 @@ impl Runtime {
                                     join = true;
                                     break;
                                 }
+                            } else if matches!(value, Value::RegExp(_)) {
+                                self.regexp_to_string(value.clone(), env, options).await?
                             } else {
                                 Value::String("[object Object]".into())
                             };

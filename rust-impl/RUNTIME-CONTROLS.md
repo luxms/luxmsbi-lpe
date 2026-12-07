@@ -81,7 +81,8 @@ automatically be treated as cancellation.
 
 ## Regex controls
 
-All LPE regex paths (`re_match`, `words`, `update_in`, vararg type selection)
+All LPE regex paths (`re_match`, `words`, `update_in`, vararg type selection,
+host-created `Value::RegExp` matching)
 use fallible search when controlled. UTF-16/legacy offsets, captures, sticky and
 global behavior are retained. Vendor search hooks execute inside VM dispatch,
 backtracking, greedy/lazy single-character loops, unanchored position scans,
@@ -100,6 +101,32 @@ Compiler emission, character-property/set expansion, result capture metadata
 construction and some fixed-size engine operations remain unpolled. The pattern
 cap reduces exposure but is not a hard compilation time or heap bound. No claim
 of bounded wall-clock cancellation latency is made.
+
+`Runtime::regexp` reuses this compiler and the existing controlled-pattern guard;
+it introduces no separate size limit. A host regex retains a shared compiled
+matcher rather than compiling on each `test`/`exec`. Active evaluation controls
+apply even when the host created the matcher before installing controls.
+Display strings, mutable property payloads, input conversion and capture outputs
+are reserved against the same intermediate budget. The compiled engine's
+unaccounted IR/property-set allocations described above remain a limitation.
+
+RegExp method overrides and last-index/input coercion callbacks share the
+caller's work, depth, allocation and cancellation state. Noncallable method
+properties are checked by borrowing, so an unused large payload is not cloned.
+Typed receiver, last-index and callback argument roots survive host-triggered
+GC; no arena borrow is held across user callbacks. `call_host_callback` exposes
+the existing non-awaiting Promise-result mode without resetting controls or
+changing ordinary function-call semantics. Host calls outside a controlled
+evaluation do not implicitly start a new control scope.
+
+Typed-regex string match/replacement reuses that same compiled matcher and
+control scope. Custom global exec loops, capture-list traversal, named-token
+scanning, and empty-match advancement checkpoint work/cancellation. Selected
+result fields are charged before copying; unused fields are not cloned.
+Custom array-like lengths never determine a preallocated vector capacity.
+Staged result identities, callback arguments, and live named-capture objects
+remain GC roots across callbacks. Output expansion and retained result slots
+share the intermediate budget; no additional user-visible size cap is added.
 
 The baseline engine also has a known UTF-16 edge case: variable-length
 lookbehind such as `(?<=\1(.*))$`, when started inside a surrogate pair, can

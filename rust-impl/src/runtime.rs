@@ -7,6 +7,15 @@ mod controls;
 mod immediate;
 #[path = "runtime_number.rs"]
 mod number;
+#[path = "runtime_primitive.rs"]
+mod primitive;
+#[path = "runtime_property.rs"]
+mod property;
+#[path = "runtime_regexp.rs"]
+mod regexp;
+#[path = "runtime_regexp_string.rs"]
+mod regexp_string;
+pub use primitive::PrimitiveHint;
 #[path = "runtime_string.rs"]
 mod string;
 pub use controls::{ControlUsage, RuntimeControls, RuntimeLimits};
@@ -18,7 +27,7 @@ use indexmap::IndexMap;
 use serde_json::{json, Value as Json};
 use std::{
     cell::{Cell, Ref, RefCell, RefMut},
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     rc::{Rc, Weak},
     sync::{
@@ -363,12 +372,31 @@ struct TaskRoots {
     literals: Vec<usize>,
 }
 
+type HostRootRegistry = RefCell<BTreeMap<usize, Weak<RefCell<TaskRoots>>>>;
+
 // Active synchronous frames only need roots, not a complete runtime facade.
 pub(crate) struct RootGuard(Rc<RefCell<TaskRoots>>);
 impl RootGuard {
     pub(crate) fn retain_task_value(&self, value: &Value) {
         if is_heap_reference(value) {
             self.0.borrow_mut().values.push(value.clone());
+        }
+    }
+}
+
+/// Keeps a value alive across evaluations and explicit garbage collection.
+/// Dropping this guard releases the root. It does not keep its runtime alive.
+#[must_use = "Dropping the guard releases the value root"]
+pub struct ValueRoot {
+    root: RootGuard,
+    registry: Weak<HostRootRegistry>,
+}
+
+impl Drop for ValueRoot {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            let key = Rc::as_ptr(&self.root.0) as usize;
+            registry.borrow_mut().remove(&key);
         }
     }
 }
@@ -382,11 +410,13 @@ impl Drop for DepthGuard {
 
 type ClosureBodies = smallvec::SmallVec<[(usize, Weak<Ast>); 8]>;
 
-/// Values belong to this runtime. Retain values across collect_garbage by passing
-/// them as roots; environment bindings and registered functions are rooted automatically.
+/// Values belong to this runtime. Retain values across collect_garbage with
+/// root_value or explicit roots; environment bindings and registered functions
+/// are rooted automatically.
 pub struct Runtime {
     arrays: Arena<Vec<Value>>,
     objects: Arena<IndexMap<String, Value>>,
+    regexps: Arena<regexp::RegExpValue>,
     functions: Arena<Function>,
     closure_bodies: Rc<RefCell<ClosureBodies>>,
     envs: Arena<Environment>,
@@ -403,6 +433,7 @@ pub struct Runtime {
     streams: Arena<streams::StreamState>,
     preserve_promises: Rc<Cell<bool>>,
     tasks: Rc<RefCell<Vec<Weak<RefCell<TaskRoots>>>>>,
+    host_roots: Rc<HostRootRegistry>,
     task_roots: Option<Rc<RefCell<TaskRoots>>>,
     syntax_roots: ast::SyntaxRoots,
     active_syntax: ast::ActiveSyntax,
@@ -423,6 +454,64 @@ impl Default for Runtime {
 }
 
 impl Runtime {
+    /// Retain a value from this runtime without exposing an environment binding.
+    /// Validates the direct handle, not its transitive graph. Owned payloads and
+    /// root storage share active evaluation controls and are charged before
+    /// allocation. Does not start or reset a control scope.
+    pub fn root_value(&self, value: &Value) -> Result<ValueRoot> {
+        self.control_checkpoint()?;
+        if self.cancelled.load(Ordering::Relaxed) {
+            let error = Error::new("Cancelled", "Evaluation cancelled");
+            return Err(self
+                .control
+                .borrow()
+                .as_ref()
+                .map_or(error.clone(), |control| control.fail(error)));
+        }
+        let valid = match value {
+            Value::Array(id) => self.arrays.with(*id, |_| ()).is_some(),
+            Value::Object(id) => self.objects.with(*id, |_| ()).is_some(),
+            Value::RegExp(id) => self.regexps.with(*id, |_| ()).is_some(),
+            Value::Function(id) => self.functions.with(*id, |_| ()).is_some(),
+            Value::Promise(id) => self
+                .promises
+                .arena()
+                .and_then(|arena| arena.with(*id, |_| ()))
+                .is_some(),
+            Value::Stream(id) => self.streams.with(*id, |_| ()).is_some(),
+            _ => true,
+        };
+        if !valid {
+            return Err(Error::new("InvalidHandle", "Expired value handle"));
+        }
+        self.validate_value(value)?;
+        self.charge_items::<ValueRoot>(1)?;
+        self.charge_intermediate(
+            std::mem::size_of::<RefCell<TaskRoots>>() + 2 * std::mem::size_of::<usize>(),
+        )?;
+        // Account logical map entries, independent of allocator-specific nodes.
+        self.charge_items::<(usize, Weak<RefCell<TaskRoots>>)>(1)?;
+        match value {
+            Value::Builtin(name) | Value::Special(name) => {
+                self.charge_intermediate(name.len())?;
+            }
+            _ => self.charge_owned_payload(value)?,
+        }
+        let root = RootGuard(Rc::new(RefCell::new(TaskRoots {
+            values: smallvec::smallvec![value.clone()],
+            env: self.global_env(),
+            ..TaskRoots::default()
+        })));
+        let key = Rc::as_ptr(&root.0) as usize;
+        self.host_roots
+            .borrow_mut()
+            .insert(key, Rc::downgrade(&root.0));
+        Ok(ValueRoot {
+            root,
+            registry: Rc::downgrade(&self.host_roots),
+        })
+    }
+
     // Each suspended branch owns a facade. Arena borrows end inside synchronous
     // methods, so futures never share a mutable Runtime reference or a RefMut.
     pub(crate) fn roots(&self, ast: &Ast, env: EnvId) -> RootGuard {
@@ -451,6 +540,7 @@ impl Runtime {
         Self {
             arrays: self.arrays.clone(),
             objects: self.objects.clone(),
+            regexps: self.regexps.clone(),
             functions: self.functions.clone(),
             closure_bodies: self.closure_bodies.clone(),
             envs: self.envs.clone(),
@@ -467,6 +557,7 @@ impl Runtime {
             streams: self.streams.clone(),
             preserve_promises: self.preserve_promises.clone(),
             tasks: self.tasks.clone(),
+            host_roots: self.host_roots.clone(),
             task_roots: Some(roots),
             syntax_roots: Rc::default(),
             active_syntax: Rc::new(RefCell::new(self.active_syntax.borrow().clone())),
@@ -490,6 +581,7 @@ impl Runtime {
         let mut rt = Self {
             arrays: Arena::default(),
             objects: Arena::default(),
+            regexps: Arena::default(),
             functions: Arena::default(),
             closure_bodies: Rc::default(),
             envs: Arena::default(),
@@ -503,6 +595,7 @@ impl Runtime {
             streams: Arena::default(),
             preserve_promises: Rc::new(Cell::new(false)),
             tasks: Rc::default(),
+            host_roots: Rc::default(),
             task_roots: None,
             syntax_roots: Rc::default(),
             active_syntax: Rc::default(),
@@ -1484,6 +1577,11 @@ impl Runtime {
     }
     pub(crate) fn borrow_object(&self, value: &Value) -> Result<Ref<'_, IndexMap<String, Value>>> {
         match value {
+            Value::RegExp(id) => self
+                .regexps
+                .borrow(*id)
+                .map(|value| Ref::map(value, |value| &value.properties))
+                .ok_or_else(|| Error::new("InvalidHandle", "Expired RegExp")),
             Value::Object(id) => self
                 .objects
                 .borrow(*id)
@@ -1493,6 +1591,15 @@ impl Runtime {
     }
     pub fn object_values(&self, value: &Value) -> Result<IndexMap<String, Value>> {
         match value {
+            Value::RegExp(_) => {
+                let values = self.borrow_object(value)?;
+                self.charge_items::<(String, Value)>(values.len())?;
+                for (key, value) in values.iter() {
+                    self.charge_intermediate(key.len())?;
+                    self.charge_value(value)?;
+                }
+                Ok(values.clone())
+            }
             Value::Object(id) => self
                 .objects
                 .with(*id, |values| {
@@ -1555,6 +1662,23 @@ impl Runtime {
         }
     }
     pub fn get(&self, value: &Value, key: &str) -> Value {
+        if let Value::RegExp(id) = value {
+            return self
+                .regexps
+                .borrow(*id)
+                .map(|value| {
+                    if key == "lastIndex" {
+                        value.last_index.clone()
+                    } else {
+                        value
+                            .properties
+                            .get(key)
+                            .cloned()
+                            .unwrap_or(Value::Undefined)
+                    }
+                })
+                .unwrap_or(Value::Undefined);
+        }
         if self.is_json_object(value) {
             return match key {
                 "parse" => Value::Builtin("JSON.parse".into()),
@@ -1621,6 +1745,10 @@ impl Runtime {
                 || matches!(value, Value::Function(id) if self.is_special_function(*id))
         };
         match value {
+            Value::RegExp(id) => self
+                .regexps
+                .borrow(*id)
+                .is_some_and(|value| value.properties.get("then").is_some_and(special)),
             Value::Object(id) if *id != self.json_object => self
                 .objects
                 .borrow(*id)
@@ -1634,6 +1762,12 @@ impl Runtime {
         }
     }
     pub fn has_own(&self, value: &Value, key: &str) -> bool {
+        if let Value::RegExp(id) = value {
+            return self
+                .regexps
+                .borrow(*id)
+                .is_some_and(|value| key == "lastIndex" || value.properties.contains_key(key));
+        }
         if self.is_json_object(value) {
             return matches!(key, "parse" | "stringify");
         }
@@ -1668,6 +1802,9 @@ impl Runtime {
     pub fn set(&mut self, value: &Value, key: &str, new: Value) -> Result<Value> {
         crate::security::key(key)?;
         self.validate_value(&new)?;
+        if let Value::RegExp(id) = value {
+            return self.set_regexp_property(*id, key, new);
+        }
         if self.is_json_object(value)
             || !matches!(value, Value::Object(_) | Value::Array(_) | Value::Date(_))
         {
@@ -1758,6 +1895,108 @@ impl Runtime {
         }
         Ok(new)
     }
+    /// Insert one value with default Array.splice(index, 0, value) semantics.
+    /// The caller handles any own splice override. Slots are moved, not cloned;
+    /// all control checks precede mutation and run without an arena borrow.
+    pub fn insert_array(&mut self, array: &Value, index: usize, value: Value) -> Result<()> {
+        let checkpoint = || {
+            self.control_checkpoint()?;
+            if self.cancelled.load(Ordering::Relaxed) {
+                let error = Error::new("Cancelled", "Evaluation cancelled");
+                return Err(self
+                    .control
+                    .borrow()
+                    .as_ref()
+                    .map_or(error.clone(), |control| control.fail(error)));
+            }
+            Ok(())
+        };
+        checkpoint()?;
+        let Value::Array(id) = array else {
+            return Err(Error::new("TypeError", "Expected array"));
+        };
+        let (len, capacity) = self
+            .arrays
+            .with(*id, |values| (values.len(), values.capacity()))
+            .ok_or_else(|| Error::new("InvalidHandle", "Expired array"))?;
+        let valid = match &value {
+            Value::Array(id) => self.arrays.with(*id, |_| ()).is_some(),
+            Value::Object(id) => self.objects.with(*id, |_| ()).is_some(),
+            Value::RegExp(id) => self.regexps.with(*id, |_| ()).is_some(),
+            Value::Function(id) => self.functions.with(*id, |_| ()).is_some(),
+            Value::Promise(id) => self
+                .promises
+                .arena()
+                .and_then(|arena| arena.with(*id, |_| ()))
+                .is_some(),
+            Value::Stream(id) => self.streams.with(*id, |_| ()).is_some(),
+            _ => true,
+        };
+        if !valid {
+            return Err(Error::new("InvalidHandle", "Expired value handle"));
+        }
+        self.validate_value(&value)?;
+        let index = index.min(len);
+        let new_len = len
+            .checked_add(1)
+            .filter(|len| *len <= u32::MAX as usize)
+            .ok_or_else(|| Error::new("RangeError", "Invalid array length"))?;
+        let new_capacity = if new_len > capacity {
+            capacity
+                .checked_mul(2)
+                .filter(|capacity| *capacity <= u32::MAX as usize)
+                .unwrap_or(new_len)
+                .max(new_len)
+        } else {
+            capacity
+        };
+        let (hole_count, hole_capacity) = if index < len {
+            self.array_holes
+                .borrow()
+                .get(id)
+                .filter(|holes| !holes.is_empty())
+                .map_or((0, 0), |holes| (holes.len(), holes.capacity()))
+        } else {
+            (0, 0)
+        };
+        let moved_slots = (len - index).max(if new_capacity > capacity { len } else { 0 });
+        for _ in 0..moved_slots {
+            checkpoint()?;
+        }
+        // HashSet iteration scans its backing table, including empty buckets.
+        for _ in 0..hole_capacity {
+            checkpoint()?;
+        }
+        self.charge_items::<Value>(new_capacity - capacity)?;
+        self.charge_items::<usize>(hole_count)?;
+        let mut shifted_holes = Vec::new();
+        if hole_count != 0 {
+            shifted_holes
+                .try_reserve_exact(hole_count)
+                .map_err(|_| self.control_limit("Array insertion allocation limit exceeded"))?;
+            let holes = self.array_holes.borrow();
+            for &hole in holes.get(id).expect("existing sparse array") {
+                shifted_holes.push(hole + usize::from(hole >= index));
+            }
+        }
+        let mut values = self
+            .arrays
+            .get_mut(*id)
+            .ok_or_else(|| Error::new("InvalidHandle", "Expired array"))?;
+        if new_capacity > capacity && values.try_reserve_exact(new_capacity - len).is_err() {
+            drop(values);
+            return Err(self.control_limit("Array insertion allocation limit exceeded"));
+        }
+        values.insert(index, value);
+        if hole_count != 0 {
+            let mut holes = self.array_holes.borrow_mut();
+            let holes = holes.get_mut(id).expect("existing sparse array");
+            holes.clear();
+            holes.extend(shifted_holes);
+        }
+        Ok(())
+    }
+
     pub fn replace_array(&mut self, value: &Value, values: Vec<Value>) -> Result<()> {
         if let Value::Array(id) = value {
             *self
@@ -1772,6 +2011,20 @@ impl Runtime {
     }
     pub fn delete(&mut self, value: &Value, key: &str) -> Result<bool> {
         crate::security::key(key)?;
+        if let Value::RegExp(id) = value {
+            let mut value = self
+                .regexps
+                .get_mut(*id)
+                .ok_or_else(|| Error::new("InvalidHandle", "Expired RegExp"))?;
+            if key == "lastIndex" {
+                return Err(Error::new(
+                    "TypeError",
+                    "Cannot delete property 'lastIndex' of [object RegExp]",
+                ));
+            }
+            value.properties.shift_remove(key);
+            return Ok(true);
+        }
         if self.is_json_object(value)
             || !matches!(value, Value::Object(_) | Value::Array(_) | Value::Date(_))
         {
@@ -1808,6 +2061,15 @@ impl Runtime {
     }
     pub fn keys(&self, value: &Value) -> Vec<String> {
         match value {
+            Value::RegExp(id) => {
+                let mut keys: Vec<_> = self
+                    .regexps
+                    .borrow(*id)
+                    .map(|value| value.properties.keys().cloned().collect())
+                    .unwrap_or_default();
+                keys.sort_by_key(|key| array_index(key).map_or((1, 0), |index| (0, index)));
+                keys
+            }
             Value::Object(id) => {
                 let mut keys: Vec<String> = self
                     .objects
@@ -1886,6 +2148,11 @@ impl Runtime {
             Value::String(s) => s.clone(),
             Value::Utf16(s) => String::from_utf16_lossy(s),
             Value::Object(_) | Value::Stream(_) => "[object Object]".into(),
+            Value::RegExp(id) => self
+                .regexps
+                .borrow(*id)
+                .map(|value| value.compiled.display.to_string())
+                .unwrap_or_else(|| "undefined".into()),
             Value::Promise(_) => "[object Promise]".into(),
             Value::Array(id) => {
                 if !seen.insert(*id) {
@@ -1965,10 +2232,14 @@ impl Runtime {
             return self.to_number(a) == self.to_number(b);
         }
         match (a, b) {
-            (Value::String(_), Value::Array(_) | Value::Object(_) | Value::Date(_))
-            | (Value::Array(_) | Value::Object(_) | Value::Date(_), Value::String(_)) => {
-                self.to_string(a) == self.to_string(b)
-            }
+            (
+                Value::String(_),
+                Value::Array(_) | Value::Object(_) | Value::Date(_) | Value::RegExp(_),
+            )
+            | (
+                Value::Array(_) | Value::Object(_) | Value::Date(_) | Value::RegExp(_),
+                Value::String(_),
+            ) => self.to_string(a) == self.to_string(b),
             _ => false,
         }
     }
@@ -2111,6 +2382,18 @@ impl Runtime {
                 json!({"$lpe":"function"})
             }
             Value::Promise(_) => json!({}),
+            Value::RegExp(id) => {
+                if !seen.insert((2, *id)) {
+                    return Err(Error::new("TypeError", "Circular RegExp"));
+                }
+                let fields = self.borrow_object(value)?;
+                let output = fields
+                    .iter()
+                    .map(|(key, value)| Ok((key.clone(), self.json_inner(value, seen, depth + 1)?)))
+                    .collect::<Result<serde_json::Map<_, _>>>()?;
+                seen.remove(&(2, *id));
+                Json::Object(output)
+            }
             Value::Stream(_) => {
                 return Err(Error::new(
                     "TypeError",
@@ -2557,8 +2840,25 @@ impl Runtime {
         env: EnvId,
         options: &'a EvalOptions,
     ) -> LocalBoxFuture<'a, Result<Value>> {
+        self.call_host_callback(function, args, env, options)
+    }
+
+    /// Invoke an ordinary callback as native JavaScript would: retain returned
+    /// promises without awaiting them. Shares the caller's controls and roots;
+    /// ordinary call_value/call_with_options semantics are unchanged.
+    pub fn call_host_callback<'a>(
+        &'a mut self,
+        function: Value,
+        args: Vec<Value>,
+        env: EnvId,
+        options: &'a EvalOptions,
+    ) -> LocalBoxFuture<'a, Result<Value>> {
         Box::pin(async move {
             let mut task = self.task(&Ast::Null, env);
+            task.retain_task_value(&function);
+            for value in &args {
+                task.retain_task_value(value);
+            }
             task.preserve_promises = Rc::new(Cell::new(true));
             task.call_with_options(function, args, env, options).await
         })
@@ -2815,6 +3115,21 @@ impl Runtime {
                         .await
                 }
                 Value::Builtin(name) => {
+                    if matches!(name.as_str(), "invoke" | "_call_obj_meth_")
+                        && matches!(args.first(), Some(Value::String(_) | Value::Utf16(_)))
+                        && matches!(args.get(2), Some(Value::RegExp(_)))
+                    {
+                        if let Some(method) = args.get(1).and_then(regexp_string::method_name) {
+                            let mut args = args;
+                            args.remove(1);
+                            return self.regexp_string_builtin(method, args, env, options).await;
+                        }
+                    }
+                    if matches!(name.as_str(), "replace" | "replaceAll")
+                        && matches!(args.get(1), Some(Value::RegExp(_)))
+                    {
+                        return self.regexp_string_builtin(&name, args, env, options).await;
+                    }
                     let first = args.first().cloned().unwrap_or(Value::Undefined);
                     match name.as_str() {
                         "JSON.parse" | "JSON.stringify" => {
@@ -3092,6 +3407,22 @@ impl Runtime {
         options: &'a EvalOptions,
     ) -> LocalBoxFuture<'a, Result<Value>> {
         Box::pin(async move {
+            if matches!(receiver, Value::String(_) | Value::Utf16(_))
+                && matches!(name, "match" | "replace" | "replaceAll")
+                && matches!(args.first(), Some(Value::RegExp(_)))
+            {
+                let mut parameters = args;
+                self.charge_items::<Value>(1)?;
+                parameters.insert(0, receiver);
+                return self
+                    .regexp_string_builtin(name, parameters, env, options)
+                    .await;
+            }
+            if matches!(receiver, Value::RegExp(_)) {
+                return self
+                    .call_regexp_method(receiver, name, args, env, options)
+                    .await;
+            }
             let custom = self.safe_get(&receiver, name)?;
             if custom.is_callable() {
                 return self.call_with_options(custom, args, env, options).await;
@@ -3144,10 +3475,12 @@ impl Runtime {
             ))
         })
     }
-    /// Collect unreachable arena objects. External values must be supplied as roots.
+    /// Collect unreachable arena objects. External values must have a ValueRoot
+    /// guard or be supplied as explicit roots.
     pub fn collect_garbage(&mut self, roots: &[Value]) {
         let mut arrays = HashSet::new();
         let mut objects = HashSet::new();
+        let mut regexps = HashSet::new();
         let mut functions = HashSet::new();
         let mut envs = HashSet::new();
         let mut literals = HashSet::new();
@@ -3158,7 +3491,13 @@ impl Runtime {
         self.tasks
             .borrow_mut()
             .retain(|task| task.strong_count() > 0);
-        for task in self.tasks.borrow().iter().filter_map(Weak::upgrade) {
+        for task in self
+            .tasks
+            .borrow()
+            .iter()
+            .chain(self.host_roots.borrow().values())
+            .filter_map(Weak::upgrade)
+        {
             let task = task.borrow();
             values.extend(task.values.clone());
             environments.push(task.env);
@@ -3186,6 +3525,20 @@ impl Runtime {
             }
             if let Some(value) = values.pop() {
                 match value {
+                    Value::RegExp(id) if regexps.insert(id) => {
+                        if let Some(value) = self.regexps.borrow(id) {
+                            if is_heap_reference(&value.last_index) {
+                                values.push(value.last_index.clone());
+                            }
+                            values.extend(
+                                value
+                                    .properties
+                                    .values()
+                                    .filter(|value| is_heap_reference(value))
+                                    .cloned(),
+                            );
+                        }
+                    }
                     Value::Stream(id) if streams.insert(id) => {
                         if let Some(stream) = self.streams.get(id) {
                             values.push(stream.value.clone());
@@ -3260,6 +3613,7 @@ impl Runtime {
         }
         self.arrays.sweep(&arrays);
         self.objects.sweep(&objects);
+        self.regexps.sweep(&regexps);
         self.functions.sweep(&functions);
         self.envs.sweep(&envs);
         self.literals.sweep(&literals);
@@ -3301,6 +3655,7 @@ impl Runtime {
     pub fn live_allocations(&self) -> usize {
         self.arrays.live_len()
             + self.objects.live_len()
+            + self.regexps.live_len()
             + self.functions.live_len()
             + self.envs.live_len()
             + self.literals.live_len()
@@ -3314,6 +3669,7 @@ fn is_heap_reference(value: &Value) -> bool {
         value,
         Value::Array(_)
             | Value::Object(_)
+            | Value::RegExp(_)
             | Value::Function(_)
             | Value::Promise(_)
             | Value::Stream(_)

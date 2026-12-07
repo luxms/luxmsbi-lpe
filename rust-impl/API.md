@@ -13,6 +13,8 @@ evidence and remaining coverage gaps are recorded in `coverage.json`.
 | `EVAL` | `Runtime::eval_in` with an explicit environment |
 | `EVAL` on runtime-created AST values | `Runtime::eval_value_in` in the existing environment and control scope |
 | Ordinary `String(value)` in host integrations | `Runtime::coerce_string_in` in the existing environment and control scope |
+| Host-created regular expression values | `Runtime::regexp(pattern, flags)` returning a typed `Value::RegExp` |
+| Native callbacks that must not await a returned Promise | `Runtime::call_host_callback(function, args, env, options)` |
 | `STDLIB` | Standard-library environment installed by `Runtime::new` |
 | `$getvar$`, `$setvar$`, `$var$` | `lookup`, `lookup_async`, object-only `assign`, `assign_async`, `undefine` |
 | `makeSF` | `register_special` with raw AST arguments |
@@ -109,7 +111,7 @@ awaited values; ordinary returned LPE functions retain their callback semantics.
 The API preserves native identity and GC roots across callbacks, shares existing
 work/allocation/depth/cancellation controls, and does not start a new evaluation.
 Default array traversal is iterative. `q` and its quote aliases use this behavior
-for objects/arrays while retaining the optimized evaluator's primitive budget
+for objects/arrays/host regexes while retaining the optimized evaluator's primitive budget
 contract and source-defined flag-selection order. Other arithmetic/numeric
 coercions and host-specific Date/function formatting are not changed by this API.
 `tests/string_coercion.rs` and `tests/string_controls.rs` cover these contracts.
@@ -296,6 +298,115 @@ flags and preserves global/sticky matching, captures, named groups, and `d`
 indices. Unicode `u`/`v` matching and legacy code-unit matching are distinct;
 the public input/output contract remains UTF-8.
 
+Hosts can create a runtime-visible expression with `Runtime::regexp(pattern,
+flags) -> Result<Value>`. The returned `Value::RegExp` is a typed arena handle,
+not an ordinary hash. Its compiled matcher is reused across calls. No global
+`RegExp` constructor is installed and there is no JSON wire tag for constructing
+regexes. As with other native handles, callers must retain external values in
+`collect_garbage` roots; handles must not be moved between runtimes.
+
+```rust
+let mut runtime = lpe::Runtime::new();
+let pattern = runtime.regexp("(?<word>a+)", "dg")?;
+runtime.set_global("pattern", pattern);
+let matched = runtime.eval("invoke(pattern, \"test\", \"aa\")")?;
+# Ok::<(), lpe::Error>(())
+```
+
+Safe reads expose own properties only. `lastIndex` is an own, writable,
+non-enumerable, nondeletable property (deletion throws `TypeError`); `source`,
+`flags`, and inherited methods are not exposed by `get_in` unless shadowed by
+an own property. The safe setter defines own properties, so `source`, `flags`,
+and boolean flag fields can be shadowed. Their live overrides affect inherited
+`toString` in source-then-flags order, not the compiled matcher.
+`invoke` and bound receiver dispatch provide
+`test`, `exec`, `toString`, and `valueOf`. Own method overrides remain live;
+inherited `test` respects a callable own `exec`. Matching uses UTF-16 offsets,
+including named captures and `d` indices. Non-global matching still converts
+`lastIndex` to a length before ignoring it. Empty matches do not automatically
+advance `lastIndex`.
+
+Typed regexes are accepted by `invoke(text, "match", pattern)`,
+`invoke(text, "replace", pattern, replacement)`, and
+`invoke(text, "replaceAll", pattern, replacement)`, including internal UTF-16
+strings. Global LPE `replace` and `replaceAll` use the same regex path. Hosts
+can call these through `call_host_callback(Value::Builtin("invoke"), ...)`;
+no additional public callback API is required. String-pattern overloads are
+unchanged.
+
+`coerce_primitive_in(value, PrimitiveHint, env, options)` exposes narrow ordinary
+primitive conversion for host algorithms that need default/number/string hint
+ordering without immediately stringifying the result. `PrimitiveHint::Default`
+uses number order except for Date; `Number` and `String` choose the explicit
+order. Methods are read live and called at most once in that order. An array's
+default `toString` invokes its live `join` once: a nonprimitive join result does
+not restart conversion or retry `valueOf`. Numeric regex lengths/positions use
+this helper. General arithmetic and the existing String evaluator entry point
+are unchanged; no `Symbol.toPrimitive` reflection is introduced.
+
+These paths target the converted-`flags` contract in
+[ECMAScript 2024](https://tc39.es/ecma262/2024/multipage/text-processing.html#sec-regexp.prototype-@@replace),
+observed with Node 26.13.0. Node 22.23.4 instead consults the `global` property
+for match/replace; own `flags` string hooks therefore have different traces
+and may produce different `lastIndex` effects on that older runtime. This is
+an intentional Node-version compatibility boundary, not universal V8 parity.
+`replaceAll` performs its global-flags preflight before input conversion, then
+the replacement algorithm reads flags again. Global empty matches advance by
+UTF-16 units or code points according to the converted `u`/`v` flags.
+
+A callable own `exec` supplies live array-like match objects; noncallable `exec`
+falls back to the compiled matcher. Replacement stages all result handles
+before calling replacers, retaining identity and observing later mutations.
+Length, position, captures, groups, and replacement values are converted in
+algorithm order. Substitution supports dollar escapes, full match, prefix,
+suffix, numbered captures, and named captures. Missing captures stay undefined
+in callback arguments and substitute empty text. Callback Promise results are
+not awaited. Raw thrown values retain their existing LPE error contract.
+
+Additional own properties are enumerable, mutable, and GC-traced. String
+conversion uses the regex literal and live string hooks. JSON serialization
+omits `lastIndex` and inherited methods: a fresh regex serializes as `{}`.
+Enumerable extras and own `toJSON` callbacks follow the ordinary serializer.
+This does not add prototype reflection, arbitrary accessors, JavaScript `this`
+binding, legacy `RegExp.prototype.compile`, the global constructor, or symbol
+protocol customization. Other string-pattern functions are unchanged. It is not the full
+JavaScript RegExp object/prototype surface.
+
+`Runtime::call_host_callback` exposes the callback mode already used by JSON
+conversion. It retains Promise results as objects, shares the active control
+scope, and roots the function and arguments during the call. It still preserves
+LPE's existing returned-function application behavior. Ordinary `call_value`
+and `call_with_options` behavior is unchanged. The returned future may suspend
+while executing the callback itself; the API is not a synchronous executor.
+
+`Runtime::own_callable(&value, key) -> Result<Option<Value>>` lets hosts inspect
+own callable properties on application objects, arrays, and typed RegExp values
+without copying noncallable payloads. It checks the existing forbidden-key
+policy, polls active controls, and charges a callable value and its owned
+payload before cloning it. It neither invokes hooks nor starts a control scope.
+Both an absent property and a present noncallable property return `None`; use
+`has_own` to distinguish an explicit shadow from an inherited-method fallback.
+Inherited methods and synthetic host-object methods are not returned. This is
+a Rust host accessor, not a new LPE builtin or a prototype/reflection interface.
+
+`Runtime::get_checked(&value, key) -> Result<Value>` reads the same values as
+`get`, with forbidden-key validation and the active evaluation's controls.
+It borrows object fields, array slots/properties, and RegExp fields, then charges
+owned strings, UTF-16 units, and builtin/special names before copying them.
+Arena handles remain shallow: their contents are neither copied nor traversed.
+Synthetic JSON methods, callable names, string lengths, and UTF-16 indexed
+characters preserve `get` results. Key bytes and UTF-16 units scanned in UTF-8
+strings have cooperative work checkpoints. Generated strings/characters are
+charged for their actual owned payload; stack values and shared handles require
+no payload allocation. No callbacks are invoked and no control scope is started
+or reset. Without an active scope, only the forbidden-key check is added to
+`get`. The existing unchecked `get` API and its callers are unchanged. This host
+accessor is not the interpreter's broader `safe_get` policy or a new LPE builtin.
+
+`tests/host_regexp.rs`, `tests/host_regexp_controls.rs`,
+`tests/host_regexp_string.rs`, and `tests/host_regexp_string_controls.rs` exercise the host
+surface separately from the existing string-pattern differential fixtures.
+
 Without opt-in controls, the historical checks remain between matches.
 `RuntimeControls` adds same-thread host polling and deterministic work accounting
 inside UTF-16/UCS-2 searches, plus bounded compiler input and compiler-input
@@ -305,8 +416,9 @@ polling. This is cooperative, not a hard time or heap quota. See
 ## Explicit exclusions
 
 - Arbitrary JavaScript execution, prototypes, reflection, and native host objects.
-- Native JavaScript `RegExp` objects. Portable string-pattern operations remain
-  in scope and must be tested independently of this exclusion.
+- The JavaScript global `RegExp` constructor and its prototype/reflection
+  surface. Typed host-created regexes and portable string-pattern operations
+  are supported separately; neither exclusion waives their compatibility tests.
 - Documentation APIs and data remain JS/V8-only: `makeDoc`,
   `makeDocForContextes`, `prepareContext`, `DOC`, `LOCALE_DOC`, `DOC_WARNINGS`,
   and `findDoc`. Rust provides neither these exports nor documentation metadata.
@@ -319,7 +431,7 @@ regular expressions:
 
 | JS-only surface | Portable Rust behavior retained |
 | --- | --- |
-| `RegExp()` objects and native `.test()`/`.exec()` methods | String patterns in `re_match`, `words`, `update_in`, and vararg types, using `regress` |
+| Global `RegExp()` constructor and prototype/reflection APIs | Typed host-created regexes with `invoke` methods, plus string patterns in `re_match`, `words`, `update_in`, and vararg types, using `regress` |
 | JS `new`, native `Array`/`Object`/`Date` constructors and prototypes | LPE arrays, hashes, tuples, dates, conversions, and datetime functions |
 | `invoke`, `_call_obj_meth_`, `_get_obj_meth_`, and `~>` receiver dispatch with JS `this` binding | LPE member access, assignment, registered Rust callbacks, and parsing/deparsing that syntax |
 | Native `console`, arbitrary JS host objects, execution and reflection | Portable JSON functions and LPE AST evaluation (`eval`, `eval_ast`, `eval_lpe`, `rep`) |

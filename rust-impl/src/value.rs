@@ -9,6 +9,7 @@ pub enum Value {
     Utf16(Vec<u16>),
     Array(usize),
     Object(usize),
+    RegExp(usize),
     Function(usize),
     Builtin(String),
     Special(String),
@@ -46,6 +47,7 @@ impl Value {
             Self::String(_) | Self::Utf16(_) => "string",
             Self::Array(_)
             | Self::Object(_)
+            | Self::RegExp(_)
             | Self::Date(_)
             | Self::Promise(_)
             | Self::Stream(_) => "object",
