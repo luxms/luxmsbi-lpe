@@ -1,5 +1,5 @@
 import { except } from "../lib/exception.js";
-import { isFunction, isString } from "../lib/utils.js";
+import { isBoolean, isFunction, isNumber, isString } from "../lib/utils.js";
 import { evaluationPolicy } from '../lib/evaluation-policy';
 import { markUnsafe } from '../lib/security';
 
@@ -26,6 +26,22 @@ _context["str"] = (...args) => {
    * @category Работа со строками | 1
    */
   return args.map(x => isString(x) ? x : isFunction(x) ? x.lpeName : JSON.stringify(x)).join('');
+};
+
+_context["&"] = (left, right) => {
+  /**
+   * Соединяет два скалярных значения как текст. null и undefined дают пустую строку.
+   *
+   * @usage left & right
+   * @param left [string | number | boolean | null | undefined] Первое значение.
+   * @param right [string | number | boolean | null | undefined] Второе значение.
+   * @example "Заказ " & 42 => "Заказ 42"
+   * @category Работа со строками | 2
+   */
+  if (![left, right].every(value => value === null || value === undefined || isString(value) || isNumber(value) || isBoolean(value))) {
+    throw new TypeError("Text concatenation expects scalar operands.");
+  }
+  return String(left ?? "") + String(right ?? "");
 };
 
 

@@ -10,11 +10,11 @@ for (const [priority, operators] of [
   [2, [':']], [20, [':=', '<-']], [21, ['=>']],
   [30, ['and', 'or', 'nor', 'nand', 'car', 'cdr', '⍴', 'in', 'is']],
   [40, ['~', '!~', '=', '==', '===', '!==', '!=', '<', '<=', '>', '>=', '<>', '@']],
-  [50, ['+', '-', '#']], [60, ['*', '/']],
+  [45, ['&']], [50, ['+', '-', '#']], [60, ['*', '/']],
   [70, ['.', '..', '->', '->>']], [90, ['::']],
 ]) for (const op of operators) PRIORITY[op] = priority;
 const SPELLING = {and: '&&', or: '||', nor: '⍱', nand: '⍲', car: '⊣', cdr: '⊢'};
-const LEFT_ASSOC = new Set(['<-', '=>', '+', '-', '#', '*', '/', '.', '..', '->', '->>']);
+const LEFT_ASSOC = new Set(['<-', '=>', '&', '+', '-', '#', '*', '/', '.', '..', '->', '->>']);
 const CALLABLE_OPERATORS = new Set(['and', 'or', 'nor', 'nand', 'car', 'cdr']);
 const isUnary = (expr) => isArray(expr) && expr.length === 2 && ['+', '-', '#', '@', 'not'].includes(expr[0]);
 

@@ -33,6 +33,33 @@
 export const LOCALE_DOC = {
 //#region STDLIB
   "STDLIB": {
+//#region &
+    "&": {
+      en: `/**
+            * Concatenates two scalar values as text. null and undefined become empty strings.
+            *
+            * @usage left & right
+            * @param left [string | number | boolean | null | undefined] First value.
+            * @param right [string | number | boolean | null | undefined] Second value.
+            * @example "Order " & 42 => "Order 42"
+            * @category Working with Strings | 2
+            */`,
+      ru: `/**
+            * Соединяет два скалярных значения как текст. null и undefined дают пустую строку.
+            *
+            * @usage left & right
+            * @param left [string | number | boolean | null | undefined] Первое значение.
+            * @param right [string | number | boolean | null | undefined] Второе значение.
+            * @example "Заказ " & 42 => "Заказ 42"
+            * @category Работа со строками | 2
+            */`,
+      hash: 474056849,
+    },
+//#endregion &
+
+
+
+
 //#region add
     "add": {
       en: `/**
@@ -1593,6 +1620,37 @@ export const LOCALE_DOC = {
       hash: 874079944,
     },
 //#endregion fn
+
+
+
+
+//#region FORMAT
+    "FORMAT": {
+      en: `/**
+            * Formats a date for a DAX title. The dd MMM yyyy pattern uses English
+            * month abbreviations. A blank date returns an empty string.
+            *
+            * @usage FORMAT(value, pattern)
+            * @param value [DateInput] A date, a date with time, or a D literal.
+            * @param pattern [string] The dd MMM yyyy pattern.
+            * @result Formatted date.
+            * @example FORMAT("2026-03-05", "dd MMM yyyy") => "05 Mar 2026"
+            * @category Calendar Functions | 36
+            */`,
+      ru: `/**
+            * Форматирует дату для заголовка DAX. В формате dd MMM yyyy используются
+            * английские сокращения месяцев. Пустая дата даёт пустую строку.
+            *
+            * @usage FORMAT(value, pattern)
+            * @param value [DateInput] Дата, дата со временем или D-строка.
+            * @param pattern [string] Формат dd MMM yyyy.
+            * @result Отформатированная дата.
+            * @example FORMAT("2026-03-05", "dd MMM yyyy") => "05 Mar 2026"
+            * @category Календарные функции | 36
+            */`,
+      hash: 494071837,
+    },
+//#endregion FORMAT
 
 
 

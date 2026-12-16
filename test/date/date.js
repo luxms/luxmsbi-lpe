@@ -630,7 +630,7 @@ describe("Календарные операции с датой и времен�
 
 describe("Совместимость календарных функций", () => {
   it("Экспортирует все календарные функции через DATE_FUNCTIONS", () => {
-    const names = ["dateShift", "today", "bound", "extend", "toStart", "toEnd", "isoy", "isoq", "isom", "isow", "isod", "extract", "year", "hoty", "qoty", "moty", "woty", "doty"];
+    const names = ["dateShift", "today", "bound", "extend", "toStart", "toEnd", "isoy", "isoq", "isom", "isow", "isod", "extract", "year", "hoty", "qoty", "moty", "woty", "doty", "FORMAT"];
     assert.deepStrictEqual(Object.keys(calendar.DATE_FUNCTIONS).sort(), names.sort());
     for (const name of names) {
       assert.strictEqual(calendar.DATE_FUNCTIONS[name], calendar[name]);

@@ -6,7 +6,7 @@
 import {now, dateTimeShift, toStartTime, toEndTime, extendTimeRange, extractTime} from "./time";
 
 import {
-  unwrapQuotedString, normalizeDateUnit, isTimeUnit, l2, getDaysInMonth, getRawPeriod,
+  unwrapQuotedString, normalizeDateUnit, isTimeUnit, l2, getDaysInMonth, getRawPeriod, parseDateTime,
   ffPeriod, makePeriod, getSplitPeriod, getWeekNumber, getQuarter, getHalfYearNumber,
   getFirstMonthQuarter, getLastMonthQuarter, getStartDayWeek, getLastDayWeek, getDayNumber,
   _changeDay, _changeYear, _changeMonth,
@@ -23,6 +23,8 @@ export { getDoW } from "./utils";
 /** @typedef {import("./utils").PeriodUnit} PeriodUnit */
 /** @typedef {import("./utils").DateUnitInput} DateUnitInput */
 /** @typedef {import("./utils").PeriodUnitInput} PeriodUnitInput */
+
+const ENGLISH_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /**
  * Возвращает текущую дату по UTC, которая может отличаться от местной даты.
@@ -685,6 +687,36 @@ export function isod(dt) {
   return `${year(dt)}-${doty(dt)}`;
 }
 
+/**
+ * Форматирует календарную дату с английским сокращением месяца.
+ * Для даты со временем выводит день, записанный во входном значении.
+ *
+ * @param {DateInput | null | undefined} value Дата или пустое значение.
+ * @param {string | LpeQuotedString} pattern Поддерживается формат dd MMM yyyy.
+ * @returns {string} Отформатированная дата или пустая строка.
+ * @throws {RangeError} Дата некорректна или формат не поддерживается.
+ */
+export function FORMAT(value, pattern) {
+  /**
+   * Форматирует дату для заголовка DAX. В формате dd MMM yyyy используются
+   * английские сокращения месяцев. Пустая дата даёт пустую строку.
+   *
+   * @usage FORMAT(value, pattern)
+   * @param value [DateInput] Дата, дата со временем или D-строка.
+   * @param pattern [string] Формат dd MMM yyyy.
+   * @result Отформатированная дата.
+   * @example FORMAT("2026-03-05", "dd MMM yyyy") => "05 Mar 2026"
+   * @category Календарные функции | 36
+   */
+  const input = unwrapQuotedString(value);
+  if (input === null || input === undefined || input === "") return "";
+  if (unwrapQuotedString(pattern) !== "dd MMM yyyy") throw new RangeError("Unsupported FORMAT date pattern.");
+  const {date} = parseDateTime(input);
+  const day = l2(date.getUTCDate());
+  const year = String(date.getUTCFullYear()).padStart(4, "0");
+  return `${day} ${ENGLISH_MONTHS[date.getUTCMonth()]} ${year}`;
+}
+
 /** Календарные функции, доступные в выражениях LPE. */
 export const DATE_FUNCTIONS = {
   dateShift,
@@ -705,4 +737,5 @@ export const DATE_FUNCTIONS = {
   moty,
   woty,
   doty,
+  FORMAT,
 };

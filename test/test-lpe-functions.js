@@ -39,6 +39,48 @@ function _ok(value, msg) {
   assert.ok(value, msg);
 }
 
+describe("DAX FORMAT in the LPE context", () => {
+  it("evaluates a multiline DAX title with calendar references and preserves concatenation on round-trip", () => {
+    const source = `
+VAR firstDay = MIN ( CalendarTable[Date] )
+RETURN
+"From " &
+FORMAT ( firstDay, "dd MMM yyyy" ) &
+" to " & FORMAT ( MAX ( CalendarTable[Date] ), "dd MMM yyyy" )`;
+    const options = {squareBrackets: true};
+    const context = {
+      "sf:MIN": ([ref]) => {
+        assert.deepStrictEqual(ref, ["[]", "Date", "CalendarTable"]);
+        return "2026-01-01";
+      },
+      "sf:MAX": () => "2026-08-31",
+    };
+    const ast = lpe.parse(source, options);
+    assert.strictEqual(lpe.eval_lisp(ast, context, options), "From 01 Jan 2026 to 31 Aug 2026");
+    assert.deepStrictEqual(lpe.parse(lpe.deparse(ast), options), ast);
+  });
+
+  it("concatenates scalars with & while retaining logical &&", () => {
+    strictEqual('"A" & "B"', "AB");
+    strictEqual('"Number " & 1 + 2 & null', "Number 3");
+    strictEqual("true && false", false);
+    strictEqual('true && ("A" & "B" = "AB")', true);
+    assert.throws(() => lpe.eval_lpe('"A" & {1, 2}'), /Text concatenation expects scalar operands/);
+  });
+
+  it("formats dates and preserves the written day of a timestamp", () => {
+    strictEqual('FORMAT("2024-02-29", "dd MMM yyyy")', "29 Feb 2024");
+    strictEqual('FORMAT("2026-01-01T00:00:00+03:00", "dd MMM yyyy")', "01 Jan 2026");
+    strictEqual('FORMAT(null, "dd MMM yyyy")', "");
+    strictEqual('FORMAT(D"2026-03-05", "dd MMM yyyy")', "05 Mar 2026");
+  });
+
+  it("rejects invalid dates and unsupported format patterns", () => {
+    assert.throws(() => lpe.eval_lpe('FORMAT("2026-02-29", "dd MMM yyyy")'), /Invalid date and time/);
+    assert.throws(() => lpe.eval_lpe('FORMAT("2026-03-15", "hh:mm")'), /Unsupported FORMAT date pattern/);
+  });
+});
+
 /* ============================================================
    Полный набор тестов LPE
    ============================================================ */

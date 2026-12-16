@@ -543,6 +543,7 @@ const make_parse = function (opt = {}) {
   infixr("<>", 40);
   infixr("@", 40);
 
+  infix("&", 45);
   infix("+", 50);
   infix("-", 50);
   infix("#", 50);
