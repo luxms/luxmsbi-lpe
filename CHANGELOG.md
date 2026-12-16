@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [1.9.0](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/compare/v1.8.1...v1.9.0) (2026-12-16)
+
+
+### Features
+
+* support text concatenation and date formatting for DAX titles ([8f77fcf](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/commit/8f77fcf282e41ed93960207d2bdd321b010bc457))
+
+
+### Bug Fixes
+
+* release parser scope, text, tokens, and options after each parse ([978509e](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/commit/978509e188857df1519de854733b4f4563c437ba))
+
 ### [1.8.1](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/compare/v1.8.0...v1.8.1) (2026-11-05)
 
 
