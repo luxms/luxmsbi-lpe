@@ -9,6 +9,7 @@ const defineProperty = Object.defineProperty;
 const getPrototypeOf = Object.getPrototypeOf;
 const functionSource = Function.prototype.toString;
 const objectTag = Object.prototype.toString;
+const isRawJSON = JSON.isRawJSON;
 const forbiddenKeys = new Set([
   'constructor', 'prototype', '__proto__', 'caller', 'callee', 'arguments',
   '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__',
@@ -183,6 +184,7 @@ export function safeApply(fn, args, receiver, specialForm = false) {
   if (fn === Object.entries) return safeEntries(args[0]);
   if (fn === Object.fromEntries) return safeFromEntries(args[0]);
   if (fn === Object.hasOwn) return memberDescriptor(args[0], safeKey(args[1])) !== undefined;
+  if (fn === JSON.stringify) return safeJSONStringify(...args);
   const positions = callbackArguments.get(fn);
   if (positions) {
     args = args.slice();
@@ -294,4 +296,81 @@ export function safeGetIn(object, path) {
     object = safeGet(object, key);
   }
   return safeValue(object);
+}
+
+// JSON invokes toJSON before its replacer. Guard both callbacks while building
+// a plain data snapshot so native serialization cannot bypass safeApply.
+function safeJSONStringify(value, replacer, space) {
+  const numberValue = Number.prototype.valueOf;
+  const stringValue = String.prototype.valueOf;
+  const booleanValue = Boolean.prototype.valueOf;
+  const bigintValue = typeof BigInt === 'function' ? BigInt.prototype.valueOf : undefined;
+  const unbox = value => {
+    if (!value || typeof value !== 'object') return value;
+    const tag = reflectApply(objectTag, value, []);
+    const fn = tag === '[object Number]' ? numberValue : tag === '[object String]' ? stringValue
+      : tag === '[object Boolean]' ? booleanValue : tag === '[object BigInt]' ? bigintValue : undefined;
+    if (fn) {
+      try { return reflectApply(fn, value, []); } catch (_) { /* A custom tag is not a boxed primitive. */ }
+    }
+    return value;
+  };
+  let properties;
+  if (Array.isArray(replacer)) {
+    const names = new Set();
+    const length = replacer.length;
+    for (let i = 0; i < length; i++) {
+      const key = unbox(safeGet(replacer, i));
+      if (typeof key === 'string' || typeof key === 'number') names.add(String(key));
+    }
+    properties = [...names];
+  }
+  const parents = new Set();
+  const read = (object, key) => {
+    const descriptor = ownDescriptor(object, key);
+    if (descriptor && !('value' in descriptor)) throw securityError('Property accessors are forbidden');
+    return descriptor?.value;
+  };
+  const readToJSON = object => {
+    if (typeof object !== 'function') return safeMethod(object, 'toJSON');
+    // The JSON protocol may read an own callback on a callable without
+    // exposing function implementation properties to ordinary LPE lookup.
+    for (let current = object; current; current = getPrototypeOf(current)) {
+      if (!ownDescriptor(current, 'toJSON')) continue;
+      if (current !== object) throw securityError('Inherited host members are forbidden');
+      return read(object, 'toJSON');
+    }
+    return undefined;
+  };
+  const visit = (holder, key) => {
+    let current = safeValue(read(holder, key));
+    if (current && (typeof current === 'object' || typeof current === 'function') && !protectedObjects.has(current)) {
+      const method = readToJSON(current);
+      if (typeof method === 'function') current = safeApply(method, [key], current);
+    }
+    if (typeof replacer === 'function') current = safeApply(replacer, [key, current], holder);
+    current = unbox(current);
+    if (typeof current === 'bigint') throw new TypeError('Cannot serialize a BigInt');
+    if (!current || typeof current !== 'object') return typeof current === 'function' ? undefined : current;
+    // Native raw JSON values are immutable and carry an internal slot that
+    // must survive the snapshot. Plain objects with a rawJSON key do not.
+    if (isRawJSON && isRawJSON(current)) return current;
+    if (parents.has(current)) throw new TypeError('Converting circular structure to JSON');
+    parents.add(current);
+    let result;
+    if (Array.isArray(current)) {
+      result = [];
+      const length = current.length;
+      for (let i = 0; i < length; i++) result.push(visit(current, String(i)));
+    } else {
+      result = Object.create(null);
+      for (const name of properties || ownKeys(current)) {
+        const item = visit(current, name);
+        if (item !== undefined) result[name] = item;
+      }
+    }
+    parents.delete(current);
+    return result;
+  };
+  return JSON.stringify(visit({'': value}, ''), properties, unbox(space));
 }
