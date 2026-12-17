@@ -64,4 +64,99 @@ describe('JSON callback boundaries', () => {
     assert.throws(() => lpe.eval_lpe('invoke(JSON,"stringify",value,replacer)', {value,replacer}), denied);
     assert.strictEqual(reads, 0);
   });
+
+  it('captures array length before replacer callbacks shrink or grow it', () => {
+    for (const mutate of [array => { array.length = 1; }, array => { array.push(4); }]) {
+      const run = serialize => {
+        const value = [1, 2, 3];
+        const calls = [];
+        function replacer(key, item) {
+          calls.push(key);
+          if (key === '0') mutate(this);
+          return item;
+        }
+        return {result: serialize(value, replacer), calls};
+      };
+      assert.deepStrictEqual(run((value, replacer) =>
+        lpe.eval_lpe('invoke(JSON,"stringify",value,replacer)', {value, replacer})), run(JSON.stringify));
+    }
+  });
+
+  it('rejects boxed BigInt unless a callback replaces it first', () => {
+    const boxed = Object(1n);
+    for (const value of [boxed, {n: boxed}, [boxed]]) {
+      assert.throws(() => stringify(value), TypeError);
+      const replacer = (key, item) => item === boxed ? '1' : item;
+      assert.strictEqual(lpe.eval_lpe('invoke(JSON,"stringify",value,replacer)', {value, replacer}),
+        JSON.stringify(value, replacer));
+    }
+    boxed.toJSON = () => '1';
+    assert.strictEqual(stringify({n: boxed}), '{"n":"1"}');
+    assert.strictEqual(stringify({[Symbol.toStringTag]: 'BigInt', answer: 42}), '{"answer":42}');
+  });
+
+  it('calls an ordinary function own toJSON once with the original receiver and key', () => {
+    const calls = [];
+    function value() {}
+    value.toJSON = function (key) {
+      calls.push([key, this === value]);
+      return {answer: 42};
+    };
+    assert.strictEqual(stringify(value), '{"answer":42}');
+    assert.strictEqual(stringify({child: value}), '{"child":{"answer":42}}');
+    assert.strictEqual(stringify([value]), '[{"answer":42}]');
+    assert.deepStrictEqual(calls, [['', true], ['child', true], ['0', true]]);
+    assert.throws(() => lpe.eval_lpe('get_in(value,"toJSON")', {value}), denied);
+  });
+
+  it('guards callable toJSON callbacks and never invokes their accessors', () => {
+    function value() {}
+    for (const toJSON of [lpe.STDLIB.q, lpe.eval_lpe('()=>42', {}, {unsafe: true})]) {
+      value.toJSON = toJSON;
+      assert.throws(() => stringify(value), denied);
+    }
+    let reads = 0;
+    Object.defineProperty(value, 'toJSON', {get() { reads++; return () => 42; }});
+    assert.throws(() => stringify(value), denied);
+    assert.strictEqual(reads, 0);
+  });
+
+  it('rejects inherited application toJSON methods in safe mode', () => {
+    let calls = 0;
+    class Row {
+      constructor() { this.answer = 42; }
+      toJSON() { calls++; return {value: this.answer}; }
+    }
+    for (const value of [new Row(), {child: new Row()}]) {
+      assert.throws(() => stringify(value), denied);
+    }
+    function callable() {}
+    Object.setPrototypeOf(callable, {toJSON() { calls++; return 42; }});
+    assert.throws(() => stringify(callable), denied);
+    assert.strictEqual(calls, 0);
+    const value = new Row();
+    assert.strictEqual(lpe.eval_lpe('invoke(JSON,"stringify",value)', {value}, {unsafe: true}), '{"value":42}');
+    assert.strictEqual(calls, 1);
+    value.toJSON = function () { return {value: this.answer}; };
+    assert.strictEqual(stringify(value), '{"value":42}');
+  });
+
+  (typeof JSON.rawJSON === 'function' ? it : it.skip)('preserves raw JSON values and replacer behavior', () => {
+    const raw = JSON.rawJSON('9007199254740993');
+    for (const value of [raw, {n: raw, omitted: 42}, [raw], {rawJSON: '123'}]) {
+      for (const replacer of [undefined, ['n'], (key, item) => item]) {
+        assert.strictEqual(lpe.eval_lpe('invoke(JSON,"stringify",value,replacer)', {value, replacer}),
+          JSON.stringify(value, replacer));
+      }
+    }
+    const value = {n: raw};
+    for (const replacer of [
+      (key, item) => item === raw ? 'replacement' : item,
+      (key, item) => key === 'n' ? JSON.rawJSON('123') : item,
+    ]) {
+      assert.strictEqual(lpe.eval_lpe('invoke(JSON,"stringify",value,replacer)', {value, replacer}),
+        JSON.stringify(value, replacer));
+    }
+    assert.strictEqual(lpe.eval_lpe('invoke(JSON,"stringify",invoke(JSON,"rawJSON","123"))'), '123');
+  });
 });
