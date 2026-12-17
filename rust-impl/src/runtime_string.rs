@@ -104,12 +104,24 @@ impl Runtime {
         self.coerce_string_impl(value, false, env, options)
     }
 
-    pub(super) fn coerce_default_array_join_in<'a>(
+    /// Join an Array with ",", bypassing its own toString/valueOf/join hooks.
+    /// Elements use ordinary String conversion; nullish elements become empty.
+    /// Shares active joins, roots, and caller controls without starting a budget.
+    /// Returns String or Utf16, or TypeError if the receiver is not an Array.
+    pub fn coerce_default_array_join_in<'a>(
         &'a mut self,
         value: Value,
         env: EnvId,
         options: &'a EvalOptions,
     ) -> LocalBoxFuture<'a, Result<Value>> {
+        if !matches!(value, Value::Array(_)) {
+            return Box::pin(async {
+                Err(Error::new(
+                    "TypeError",
+                    "Default array join requires an array",
+                ))
+            });
+        }
         self.coerce_string_impl(value, true, env, options)
     }
 
