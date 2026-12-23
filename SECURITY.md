@@ -36,6 +36,23 @@ The same checks apply to higher-order callbacks, promise results, stream
 values, and own `whenReady` callbacks. Rejected operations raise an error with
 name `LPESecurityError` and code `LPE_SECURITY`.
 
+`JSON.stringify` applies the same callback checks to `toJSON` and replacer
+functions. Own `toJSON` methods on application objects and ordinary functions
+are supported, as is the built-in `Date.prototype.toJSON` method. Callbacks
+retain their receivers and arguments; array traversal uses the initial length
+even when a callback changes it. Boxed BigInt values require a callback to
+convert them before serialization, just as with native `JSON.stringify`.
+Native `JSON.rawJSON` values are preserved when the JavaScript runtime supports
+that API.
+
+> [!NOTE]
+> Safe-mode JSON serialization now rejects inherited application `toJSON`
+> methods, including methods defined on a class prototype, and property
+> accessors. Earlier LPE versions delegated these calls to native
+> `JSON.stringify`, which could invoke them. Supply `toJSON` as an own data
+> property of the instance, or provide plain JSON data. This restriction does
+> not change the behavior of explicitly enabled trusted (`unsafe`) evaluation.
+
 Host callbacks are trusted application code. Expose only reviewed operations
 and pass untrusted request data as plain JSON. Proxies, executable accessors,
 and custom coercion hooks are outside the data contract. Initialize the
