@@ -3,13 +3,14 @@ const isString = (arg) => (typeof arg === 'string');
 const isNumber = (arg) => (typeof arg === 'number');
 const isBoolean = (arg) => arg === true || arg === false;
 import { isHash } from "./lib/utils";
+import { isBareName } from "./lpel";
 
 // Те же binding powers, что у Pratt-парсера в lpep.js.
 const PRIORITY = Object.create(null);
 for (const [priority, operators] of [
   [2, [':']], [20, [':=', '<-']], [21, ['=>']],
-  [30, ['and', 'or', 'nor', 'nand', 'car', 'cdr', '⍴', 'in', 'is']],
-  [40, ['~', '!~', '=', '==', '===', '!==', '!=', '<', '<=', '>', '>=', '<>', '@']],
+  [30, ['and', 'or', 'nor', 'nand', 'car', 'cdr', '⍴', 'is']],
+  [40, ['~', '!~', '=', '==', '===', '!==', '!=', '<', '<=', '>', '>=', '<>', '@', 'in']],
   [45, ['&']], [50, ['+', '-', '#']], [60, ['*', '/']],
   [70, ['.', '..', '->', '->>']], [90, ['::']],
 ]) for (const op of operators) PRIORITY[op] = priority;
@@ -80,7 +81,11 @@ export function deparse(lispExpr, opts) {
       const prefix = args.slice(1).join("Δ");
       return prefix + op + (prefix.includes("r") ? args[0] : fixString(args[0])) + op;
     }
-    if (op === '[]') return (args[1] ?? '') + '[' + args[0] + ']';
+    if (op === '[]') {
+      const [column, table] = args;
+      const qualifier = table === undefined || isBareName(table) ? table ?? '' : "'" + fixString(table) + "'";
+      return qualifier + '[' + column + ']';
+    }
     if (op === '[') return '[' + args.map(arg => deparse(arg)).join(', ') + ']';
     if (op === '()') return '(' + args.map(arg => deparse(arg)).join(', ') + ')';
     if (op === 'tuple') return '(' + (args.length === 0 ? ',' : args.length === 1 ? deparse(args[0]) + ',' : args.map(arg => deparse(arg)).join(', ')) + ')';

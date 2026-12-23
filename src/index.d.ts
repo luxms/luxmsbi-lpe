@@ -42,6 +42,8 @@ export interface EvalOptions {
    * Should `[Square Brackets]` be interpreted as string
    */
   squareBrackets?: boolean;
+  /** Suppress console diagnostics for parse errors. The parser still throws. */
+  quiet?: boolean;
 }
 
 export function parse(lpeExpression: string, options?: EvalOptions): any;

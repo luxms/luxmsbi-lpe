@@ -291,6 +291,34 @@ describe('LPE tests', function() {
     });
   });
 
+  describe('shared DAX syntax', function () {
+    const options = {squareBrackets: true};
+
+    it('parses and round-trips quoted table and column references', function () {
+      const ast = ['SUM', ['[]', 'Order ID', "Customer's Orders"]];
+      assert.deepStrictEqual(lpe.parse("SUM('Customer''s Orders'[Order ID])", options), ast);
+      assert.deepStrictEqual(lpe.parse(lpe.deparse(ast), options), ast);
+      assert.deepStrictEqual(lpe.parse('SUM(Orders[Order ID])', options), ['SUM', ['[]', 'Order ID', 'Orders']]);
+    });
+
+    it('parses case-insensitive VAR and RETURN along with multi-line text and doubled quotes', function () {
+      const source = 'var Count = 2\nreturn Count & " new ""hires""\n2026"';
+      const ast = ['let*', ['[', ['[', 'Count', 2]], ['&', 'Count', ['"', ' new "hires"\n2026']]];
+      assert.deepStrictEqual(lpe.parse(source, options), ast);
+      assert.strictEqual(lpe.eval_lpe(source, {}, options), '2 new "hires"\n2026');
+      assert.deepStrictEqual(lpe.parse('begin(var(name), return(1))'), ['begin', ['var', 'name'], ['return', 1]]);
+    });
+
+    it('binds IN before a following logical condition', function () {
+      const source = "FILTER(Employee, Employee[Status] In {\"Current\", \"On Hold\"} && Employee[Year] = 2026)";
+      const ast = ['FILTER', 'Employee', ['and',
+        ['in', ['[]', 'Status', 'Employee'], ['vector', ['"', 'Current'], ['"', 'On Hold']]],
+        ['=', ['[]', 'Year', 'Employee'], 2026]]];
+      assert.deepStrictEqual(lpe.parse(source, options), ast);
+      assert.deepStrictEqual(lpe.parse(lpe.deparse(ast), options), ast);
+    });
+  });
+
   describe('long expressions', function () {
     it('parses a sum of thousands of terms into one list, in linear time', function () {
       const terms = Array.from({length: 3000}, (_, i) => `sum(a${i})`);

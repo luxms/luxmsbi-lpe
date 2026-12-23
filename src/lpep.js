@@ -109,19 +109,26 @@ const make_parse = function (opt = {}) {
     v = t.value;
     a = t.type;
 
-    if (a === 'name') {
-      if (m_tokens[m_token_nr]?.type === 'string_column') {                                         // Строки типа 'My Table'[My Column]
-        o = advance();                                                                              // Берем следующий
-        o.from = t.from;                                                                            // Фиксаем from, to
-        t = {...t, to: o.to}
-        v = o.sexpr = [...o.sexpr, v];                                                              // в v добавляется еще один аргумент
-
-      } else if (v === 'true' || v === 'false' || v === 'null') {
+    const next = m_tokens[m_token_nr];
+    if (next?.type === 'string_column' && (a === 'name' || a === 'string_single' && v.length === 2)) {
+      m_token_nr++;
+      o = m_symbol_table['(string_literal_column)'];
+      t = {...t, to: next.to};
+      v = ['[]', next.value, a === 'name' ? v : v[1]];
+      a = 'literal';
+    } else if (a === 'name') {
+      const startsVar = v.toUpperCase() === 'VAR' && next?.type === 'name' && ['=', ':='].includes(m_tokens[m_token_nr + 1]?.value);
+      const followsOperand = m_token?.arity === 'name' || m_token?.arity === 'literal' || [')', ']', '}'].includes(m_token?.id);
+      if (v === 'true' || v === 'false' || v === 'null') {
         o = m_symbol_table[v];
         a = "literal";
+      } else if (startsVar) {
+        v = 'VAR';
+        o = m_symbol_table[v];
       } else if (v === 'VAR' || v === 'RETURN') {                                                    // DAX-style block keywords
         o = m_symbol_table[v];
       } else if (m_expr_scope.tp === "logical") {
+        if (v.toLowerCase() === 'in' && followsOperand) v = 'in';
         if (v === "or" || v === "and" || v === "not" || v === "in" || v === "is") {
           //a = "operator";
           o = m_symbol_table[v];
@@ -504,7 +511,7 @@ const make_parse = function (opt = {}) {
   };
 
   // required for SQL logical scope where a in (1,2,3)
-  infixr("in", 30);
+  infixr("in", 40);
   infixr("is", 30);
 
   // for SQL types: '10'::BIGINT
@@ -900,7 +907,7 @@ const make_parse = function (opt = {}) {
         advance();
         continue;
       }
-      if (m_token.value === 'RETURN') {
+      if (typeof m_token.value === 'string' && m_token.value.toUpperCase() === 'RETURN') {
         advance();
         break;
       }
@@ -1007,8 +1014,10 @@ export function parse(str, options = {}) {
     return parseResult.sexpr;
 
   } catch(err) {
-    console.error("Error", err.message);
-    console.error("Error", err.stack);
+    if (!options.quiet) {
+      console.error("Error", err.message);
+      console.error("Error", err.stack);
+    }
     throw err;
   }
 }

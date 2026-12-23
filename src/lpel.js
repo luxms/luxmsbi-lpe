@@ -30,6 +30,16 @@ const isDigit = (c) => (c >= '0' && c <= '9');
 // https://stackoverflow.com/questions/9862761/how-to-check-if-character-is-a-letter-in-javascript
 //const isLetter = (c) => RegExp(/^\p{L}$/,'u').test(c);
 const isLetter = (c) => c.toLowerCase() !== c.toUpperCase();
+const isNameStart = (c) => isLetter(c) || c === '_' || c === '$';
+const isNamePart = (c) => isNameStart(c) || isDigit(c);
+
+export function isBareName(name) {
+  if (!name.length || !isNameStart(name[0])) return false;
+  for (let i = 1; i < name.length; i++) {
+    if (!isNamePart(name[i])) return false;
+  }
+  return true;
+}
 
 /**
  * SINGLE QUOTE '
@@ -171,11 +181,12 @@ export function tokenize(s, options) {
     /** @type {Array<*>} */
     const tokens = [];
     const closer = c === DQUOT ? DQUOT : c === SQUOT ? SQUOT : ']';
+    const plainQuoted = type !== 'string_column' && !flags?.length;
     let str = '';
     i += 1;                                                                                         // use global
     for (;;) {
       c = s.charAt(i);
-      if (c < ' ') {
+      if (c < ' ' && !(plainQuoted && (c === '\n' || c === '\r' || c === '\t'))) {
         makeError(make('', str) || make(type, str),
             c === '\n' || c === '\r' || c === '' ?
                 "Unterminated string." :
@@ -183,6 +194,11 @@ export function tokenize(s, options) {
       }
 
       if (c === closer) {                                                                         // Look for the closing quote.
+        if (plainQuoted && s.charAt(i + 1) === closer) {
+          str += c;
+          i += 2;
+          continue;
+        }
         break;
       }
 
@@ -265,12 +281,12 @@ export function tokenize(s, options) {
       i += 1;
       c = s.charAt(i);
 
-    } else if (isLetter(c) || c === '_' || c === '$') {                                             // Name: first char of name.
+    } else if (isNameStart(c)) {
       let name = c;
       i += 1;
       for (; ;) {
         c = s.charAt(i);
-        if (isLetter(c) || isDigit(c) || c === '_' || c === '$') {
+        if (isNamePart(c)) {
           name += c;
           i += 1;
         } else {

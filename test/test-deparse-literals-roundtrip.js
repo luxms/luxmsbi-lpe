@@ -35,6 +35,8 @@ const literals = [
 const bracketNames = [
   String.raw`[a\b]`, `[a'b]`, '[a"b]', '[city name]', '[φ]',
   `f(${String.raw`[a\b]`}, [a'b], [a"b])`,
+  "SUM('订单'[Amount])", "SUM('Plan２'[Amount])", "SUM('𐐀'[Amount])",
+  "SUM(''[Amount])", "SUM('Customer''s Orders'[Order ID])", 'Заказы2026[Сумма]',
 ];
 
 describe('LPE deparse literal round trips', function () {
