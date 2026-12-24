@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### [1.9.1](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/compare/v1.9.0...v1.9.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* preserve JSON serialization behavior ([#88](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/issues/88)) ([5f3ace7](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/commit/5f3ace7ccc0dbcaf80e7f7db380670d32e95ed19))
+
 ## [1.9.0](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/compare/v1.8.1...v1.9.0) (2026-12-16)
 
 
