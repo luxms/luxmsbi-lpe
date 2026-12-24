@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [1.10.0](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/compare/v1.9.0...v1.10.0) (2026-12-24)
+
+
+### Features
+
+* extend DAX syntax and align logical operator precedence ([b479885](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/commit/b479885e3e4e5b65ac61e0b116c284b3e0cd6575))
+* support DAX syntax and preserve quoted table references ([ac0457c](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/commit/ac0457c243ae846b5a5531a7cba9049523b839a0))
+
+
+### Bug Fixes
+
+* preserve guarded JSON callback dispatch ([be291a3](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/commit/be291a3ee1063e39264570197ea40525b326cd46))
+* preserve guarded JSON serialization semantics ([e7a5cdb](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/commit/e7a5cdb2ba9fa25bef60f9aeeaf99639055b51a8))
+
 ## [1.9.0](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/compare/v1.8.1...v1.9.0) (2026-12-16)
 
 
