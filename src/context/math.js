@@ -89,6 +89,20 @@ _context["/"] = _context["div"] = _context["divide"] = (...args) => {
 
 
 
+_context["^"] = (base, exponent) => {
+  /**
+   * Возводит число в степень.
+   * @usage base ^ exponent
+   * @param base [number] Основание
+   * @param exponent [number] Показатель степени
+   * @example 2 ^ 3 => 8
+   * @category Математические операторы | 5
+   */
+  return Math.pow(base, exponent);
+};
+
+
+
 _context["rand"] = () => {
   /**
    * Возвращает случайное число от 0 до 1.

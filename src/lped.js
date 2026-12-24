@@ -3,20 +3,21 @@ const isString = (arg) => (typeof arg === 'string');
 const isNumber = (arg) => (typeof arg === 'number');
 const isBoolean = (arg) => arg === true || arg === false;
 import { isHash } from "./lib/utils";
-import { isBareName } from "./lpel";
+import { expressionKeyword, isBareName } from "./lpel";
 
 // Те же binding powers, что у Pratt-парсера в lpep.js.
 const PRIORITY = Object.create(null);
 for (const [priority, operators] of [
   [2, [':']], [20, [':=', '<-']], [21, ['=>']],
-  [30, ['and', 'or', 'nor', 'nand', 'car', 'cdr', '⍴', 'is']],
-  [40, ['~', '!~', '=', '==', '===', '!==', '!=', '<', '<=', '>', '>=', '<>', '@', 'in']],
-  [45, ['&']], [50, ['+', '-', '#']], [60, ['*', '/']],
+  [30, ['or', 'nor', 'nand', 'car', 'cdr', '⍴']], [35, ['and']],
+  [40, ['~', '!~', '=', '==', '===', '!==', '!=', '<', '<=', '>', '>=', '<>', '@', 'in', 'is']],
+  [45, ['&']], [50, ['+', '-', '#']], [60, ['*', '/']], [65, ['^']],
   [70, ['.', '..', '->', '->>']], [90, ['::']],
 ]) for (const op of operators) PRIORITY[op] = priority;
 const SPELLING = {and: '&&', or: '||', nor: '⍱', nand: '⍲', car: '⊣', cdr: '⊢'};
-const LEFT_ASSOC = new Set(['<-', '=>', '&', '+', '-', '#', '*', '/', '.', '..', '->', '->>']);
-const CALLABLE_OPERATORS = new Set(['and', 'or', 'nor', 'nand', 'car', 'cdr']);
+const LEFT_ASSOC = new Set(['<-', '=>', '&', '+', '-', '#', '*', '/', '^', '.', '..', '->', '->>']);
+const CALLABLE_OPERATORS = new Set(['and', 'or', 'nor', 'nand', 'car', 'cdr', 'in', 'is']);
+const isKeywordArgument = arg => isArray(arg) && arg[0] === '=' && expressionKeyword(arg[1]);
 const isUnary = (expr) => isArray(expr) && expr.length === 2 && ['+', '-', '#', '@', 'not'].includes(expr[0]);
 
 function fixString(s) {
@@ -46,7 +47,7 @@ export function deparse(lispExpr, opts) {
 
   function priority(expr) {
     if (!isArray(expr) || !expr.length || !isString(expr[0])) return 100;
-    if (isUnary(expr)) return 70;
+    if (isUnary(expr)) return expr[0] === '+' || expr[0] === '-' ? 64 : 70;
     if (CALLABLE_OPERATORS.has(expr[0]) && expr.length !== 3) return 80;
     return PRIORITY[expr[0]] ?? 100;
   }
@@ -57,24 +58,20 @@ export function deparse(lispExpr, opts) {
       (side === 'right' ? LEFT_ASSOC.has(op) : !isUnary(expr) && !LEFT_ASSOC.has(expr[0]))));
   }
 
-  function operand(expr, bp, side, op, wordNames = false) {
-    if (!needsBrackets(expr, bp, side, op)) return deparse(expr, wordNames);
+  function operand(expr, bp, side, op) {
+    if (!needsBrackets(expr, bp, side, op)) return deparse(expr);
     // and(and(a,b),c) нельзя превратить в (a && b) && c: это добавляет узел ().
-    if (isArray(expr) && (CALLABLE_OPERATORS.has(expr[0]) || wordNames && ['in', 'is', 'not'].includes(expr[0]))) {
-      return call(expr[0], expr.slice(1), undefined, wordNames);
-    }
+    if (isArray(expr) && CALLABLE_OPERATORS.has(expr[0])) return call(expr[0], expr.slice(1));
     return '(' + deparse(expr) + ')';
   }
 
-  // Первый токен после запятой парсер читает в другом scope: in/is/not могут быть именами.
-  // wordNames передаём только до первого токена аргумента, не внутрь его подвыражений.
-  function call(op, args, renderedArgs, wordNames = false) {
-    const name = isArray(op) ? operand(op, 80, 'left', '(', wordNames) : String(op);
-    const text = makeMultilineArgs(renderedArgs ?? args.map((arg, i) => arg === undefined ? '' : deparse(arg, i > 0)), ',', name.length + 1);
+  function call(op, args) {
+    const name = isArray(op) ? operand(op, 80, 'left', '(') : String(op);
+    const text = makeMultilineArgs(args.map(arg => arg === undefined ? '' : deparse(arg)), ',', name.length + 1);
     return name + '(' + text + ')';
   }
 
-  function deparseSexpr(sexpr, wordNames) {
+  function deparseSexpr(sexpr) {
     const op = sexpr[0];
     const args = sexpr.slice(1);
     if (op === '"' || op === "'") {
@@ -84,7 +81,7 @@ export function deparse(lispExpr, opts) {
     if (op === '[]') {
       const [column, table] = args;
       const qualifier = table === undefined || isBareName(table) ? table ?? '' : "'" + fixString(table) + "'";
-      return qualifier + '[' + column + ']';
+      return qualifier + '[' + column.replaceAll(']', ']]') + ']';
     }
     if (op === '[') return '[' + args.map(arg => deparse(arg)).join(', ') + ']';
     if (op === '()') return '(' + args.map(arg => deparse(arg)).join(', ') + ')';
@@ -107,23 +104,25 @@ export function deparse(lispExpr, opts) {
         }).join("") + quote;
     }
     if (isUnary(sexpr)) {
-      const text = operand(args[0], 70, 'right', 'unary');
+      // ! binds more tightly than comparisons. Use word NOT to preserve the AST
+      // of NOT x IN {...} without introducing an extra grouping node.
+      if (op === 'not' && !isUnary(args[0]) && priority(args[0]) <= 70 && priority(args[0]) > 35) {
+        return 'NOT ' + deparse(args[0]);
+      }
+      const text = operand(args[0], priority(sexpr), 'right', 'unary');
       return op === 'not' ? '!' + text : op + (op === '-' && text.startsWith('-') ? ' ' : '') + text;
     }
-    if (wordNames && ['in', 'is'].includes(op)) return call(op, args);
     if (isString(op) && Object.prototype.hasOwnProperty.call(PRIORITY, op)) {
       if (CALLABLE_OPERATORS.has(op) && (args.length !== 2 ||
-          args.some((arg, i) => needsBrackets(arg, PRIORITY[op], i ? 'right' : 'left', op)))) return call(op, args);
-      const parts = args.map((arg, i) => operand(arg, PRIORITY[op], i ? 'right' : 'left', op, i === 0 && wordNames));
-      // После запятой lexer допускает эти имена; в infix-позиции это уже ключевые слова.
-      if (CALLABLE_OPERATORS.has(op) && /^(not|and|or|in|is)\b/.test(parts[1])) return call(op, args, parts);
+          args.some((arg, i) => isKeywordArgument(arg) || needsBrackets(arg, PRIORITY[op], i ? 'right' : 'left', op)))) return call(op, args);
+      const parts = args.map((arg, i) => operand(arg, PRIORITY[op], i ? 'right' : 'left', op));
       if (op === '.') return parts.reduce((text, part) => text + (/\d$/.test(text) ? ' .' : '.') + part);
       return makeMultilineArgs(parts, ' ' + (SPELLING[op] ?? op), 0);
     }
-    return call(op, args, undefined, wordNames);
+    return call(op, args);
   }
 
-  function deparse(value, wordNames = false) {
+  function deparse(value) {
     if (isString(value)) {
       return value;
 
@@ -140,7 +139,7 @@ export function deparse(lispExpr, opts) {
       return 'null';
 
     } else if (isArray(value)) {
-      return deparseSexpr(value, wordNames);
+      return deparseSexpr(value);
 
     } else if (isHash(value)) {
       return `makeHash(` + Object.entries(value)
@@ -160,8 +159,8 @@ export function deparse(lispExpr, opts) {
   function deBegin(expr) {
     if (Array.isArray(expr) && expr[0] === 'begin' && expr.length > 2) {
       const args = expr.slice(1);
+      if (args.includes(undefined) || args.some(isKeywordArgument)) return call('begin', args);
       const parts = args.map(arg => deparse(arg));
-      if (args.includes(undefined) || parts.some(text => /^(not|and|or|in|is)\b/.test(text))) return call('begin', args);
       return parts.join(';' + (lint ? '\n' : ' '));
     } else {
       return deparse(expr);

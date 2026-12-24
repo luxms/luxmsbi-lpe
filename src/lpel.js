@@ -33,8 +33,17 @@ const isLetter = (c) => c.toLowerCase() !== c.toUpperCase();
 const isNameStart = (c) => isLetter(c) || c === '_' || c === '$';
 const isNamePart = (c) => isNameStart(c) || isDigit(c);
 
+// Only the three keyword spellings are special. Keep other names case-sensitive.
+const keywords = new Map();
+for (const word of ['var', 'return', 'not', 'and', 'or', 'in', 'is']) {
+  keywords.set(word, word);
+  keywords.set(word[0].toUpperCase() + word.slice(1), word);
+  keywords.set(word.toUpperCase(), word);
+}
+export const expressionKeyword = name => keywords.get(name);
+
 export function isBareName(name) {
-  if (!name.length || !isNameStart(name[0])) return false;
+  if (!name.length || !isNameStart(name[0]) || keywords.has(name)) return false;
   for (let i = 1; i < name.length; i++) {
     if (!isNamePart(name[i])) return false;
   }
@@ -78,18 +87,22 @@ export function makeError(t, message) {
 
 const PREFIX = '>!+-*&|/%^:.';
 const SUFFIX = '=<>&|:.';
-
+export const CHAIN_OPERATORS = ['.', '..', '->', '->>'];
 
 const OPSEQ = [
   "<-", "<=", "<<", "<>",
   "==", "=>", "===",
-  "~>",
+  "~>", "..",
 ];
 
-// Операторы, перед и после которых будут удаляться переносы строки
-const OPNOLF = [
-  ".", "&"
-];
+function expectsOperand(tokens, position) {
+  const last = tokens[tokens.length - 1];
+  const token = last?.type === 'LF' ? tokens[tokens.length - 2] : last;
+  if (!token) return true;
+  // Only the parser knows whether a word is an operator or a name at a line break.
+  if (token.type === 'name') return position !== undefined && token.to !== position && keywords.has(token.value);
+  return token.type === 'operator' && ![')', ']', '}'].includes(token.value);
+}
 
 const STRFLAGS = [
   "r", "f"
@@ -122,7 +135,7 @@ export function tokenize(s, options) {
 
   /**
    *
-   * @param {'name' | 'number' | 'operator' | 'LF' | 'string_double' | 'string_single' | 'string_column' | 'string_format_start' | 'string_format_end' | '(end)'} type
+   * @param {'name' | 'member' | 'number' | 'operator' | 'LF' | 'string_double' | 'string_single' | 'string_column' | 'string_format_start' | 'string_format_end' | '(end)'} type
    * @param {*} value
    * @returns {{from, to: number, type, value}}
    */
@@ -134,6 +147,7 @@ export function tokenize(s, options) {
    * @param {string} prefix
    */
   const extractStringFlags = (prefix) => {
+    if (prefix.toUpperCase() === 'DT') return ['DT'];
     const existedFlags = [...STRFLAGS]
     const flags = [...prefix.matchAll(/[A-Z_]+/g)].map(m => m[0]);
     prefix = prefix.replaceAll(/[A-Z_]+/g, '');
@@ -194,7 +208,7 @@ export function tokenize(s, options) {
       }
 
       if (c === closer) {                                                                         // Look for the closing quote.
-        if (plainQuoted && s.charAt(i + 1) === closer) {
+        if ((plainQuoted || type === 'string_column') && s.charAt(i + 1) === closer) {
           str += c;
           i += 2;
           continue;
@@ -273,7 +287,8 @@ export function tokenize(s, options) {
 
     if (c === '\n') {
       i++;
-      if (parenDepth === 0) {                                                                       // Inside parens, newlines are whitespace, not statement separators
+      const previous = result[result.length - 1];
+      if (parenDepth === 0 && previous?.type !== 'LF' && !expectsOperand(result)) {
         result.push(make('LF', c));
       }
 
@@ -310,25 +325,19 @@ export function tokenize(s, options) {
           result.push(make("string_format_end", fid));
         }
       } else {
-        result.push(make('name', name));
+        // A member ends an operand even if its name is a keyword, e.g. obj.var.0.
+        const prev = result[result.length - 1];
+        const member = prev?.type === 'operator' && (prev.value === '~>' || CHAIN_OPERATORS.includes(prev.value));
+        result.push(make(member ? 'member' : 'name', name));
       }
 
-      // number.
-      // A number cannot start with a decimal point. It must start with a digit,
-      // possibly '0'.
-    } else if (c >= '0' && c <= '9') {
-      str = c;
-      i += 1;
-
-      // Look for more digits.
-
-      for (; ;) {
-        c = s.charAt(i);
-        if (c < '0' || c > '9') {
-          break;
-        }
-        i += 1;
+      // A leading dot starts a fraction only where an operand is expected.
+      // After a value it still selects a member, as in selection.0 or f().1.
+    } else if (isDigit(c) || (c === '.' && isDigit(s.charAt(i + 1)) && expectsOperand(result, i))) {
+      str = '';
+      while (isDigit(c)) {
         str += c;
+        c = s.charAt(++i);
       }
 
       // Look for a decimal fraction part.
@@ -442,6 +451,8 @@ export function tokenize(s, options) {
         if (i >= length || SUFFIX.indexOf(c) < 0) {
           break;
         }
+        // Keep the decimal point out of the operator in e.g. >=.5 and -.5.
+        if (c === '.' && isDigit(s.charAt(i + 1))) break;
         str += c;
         i += 1;
       }
@@ -463,27 +474,7 @@ export function tokenize(s, options) {
 
 
 
-  return result
-    .filter((token, idx, arr) => {
-      if (token.type !== "LF") {
-        return true;
-      }
-      for (let i = idx - 1; i >= 0; i--) {
-        if (arr[i].type === "operator" && OPNOLF.includes(arr[i].value)) {
-          return false;
-        } else if (arr[i].type !== "LF") {
-          break;
-        }
-      }
-      for (let i = idx + 1; i < arr.length; i++) {
-        if (arr[i].type === "operator" && OPNOLF.includes(arr[i].value)) {
-          return false;
-        } else if (arr[i].type !== "LF") {
-          break;
-        }
-      }
-      return true;
-    });
+  return result;
 }
 
 export default tokenize;

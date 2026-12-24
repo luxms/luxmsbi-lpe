@@ -10,8 +10,13 @@ VAR y = x * 2
 RETURN x + y
 ```
 
-`VAR` and `RETURN` are reserved keywords (uppercase only). Both `=` and `:=`
+Use `VAR`, `Var` or `var` for each binding and `RETURN`, `Return` or `return`
+to introduce the result. Variable names are case-sensitive. Both `=` and `:=`
 are accepted as the binding operator. Bindings can be separated by `\n` or `;`.
+
+All three spellings of `VAR` are reserved. Neither `var := 1` nor `VAR var = 1 RETURN var`
+is valid. You can still use `var` as a function name in `var(name)`, a field in
+`obj.var` or a named argument in `f(var=1)`.
 
 ## Semantics
 
@@ -84,11 +89,10 @@ inside another VAR's body — fine, because nested  let* shadows correctly:
 ## Implementation
 
 - **Parser** (`src/lpep.js`):
-  - `advance()` routes `VAR` and `RETURN` names to the symbol table (alongside
-    `or`/`and`/`not`/etc.) so they hit the prefix definition rather than being
-    treated as regular names.
+  - `advance()` recognizes the three spellings of `VAR` in expressions and
+    preserves the spelling of function names, fields and named arguments.
   - `prefix("VAR", …)` parses `name (= | :=) expr` repeatedly, separated by
-    `\n` or `;`, until it hits `RETURN`, then parses one body expression.
+    `\n` or `;`, until it hits `RETURN`, `Return` or `return`, then parses one body expression.
   - `symbol("RETURN").nud` errors out — catches stray `RETURN` outside a `VAR`
     block.
 

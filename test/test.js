@@ -85,7 +85,7 @@ describe('LPE tests', function() {
     assert.deepEqual(lpe.parse('x||y'), ['or', 'x', 'y']);
     assert.deepEqual(lpe.parse('x∧y'), ['and', 'x', 'y']);
     assert.deepEqual(lpe.parse('x∨y'), ['or', 'x', 'y']);
-    assert.deepEqual(lpe.parse('1&&3||!0'), ["and", "1", ["or", "3", ["not", "0"]]]);
+    assert.deepEqual(lpe.parse('1&&3||!0'), ["or", ["and", 1, 3], ["not", 0]]);
     assert.deepEqual(lpe.parse('period_type=3'), ['=', 'period_type', 3]);    // or use (eq?) (equals?) (equal?)
   });
 
@@ -106,18 +106,28 @@ describe('LPE tests', function() {
   });
 
   it('should parse named logical expressions a.k.a. where expressions', function() {
-    assert.deepEqual(lpe.parse('where(id=[12,3] and title~"abc" or id=2 and id=3241324132)'), ["where",["and",["=","id",["[","12","3"]],["or",["~","title",['"',"abc"]],["and",["=","id","2"],["=","id","3241324132"]]]]]);
+    assert.deepEqual(lpe.parse('where(id=[12,3] and title~"abc" or id=2 and id=3241324132)'), [
+      'where', ['or',
+        ['and', ['=', 'id', ['[', 12, 3]], ['~', 'title', ['"', 'abc']]],
+        ['and', ['=', 'id', 2], ['=', 'id', 3241324132]],
+      ],
+    ]);
 
     assert.deepEqual(lpe.parse('where( 6 and not (3 or (5 and not (4-5))))'), ["where",["and","6",["not",["()",["or","3",["()",["and","5",["not",["()",["-","4","5"]]]]]]]]]]);
 
-    assert.deepEqual(lpe.parse('where( 6 and not (3 or (5 and not (4-5))) or not (a and (b or c)) and not (x or not y))'), ["where",["and","6",["or",["not",["()",["or","3",["()",["and","5",["not",["()",["-","4","5"]]]]]]]],["and",["not",["()",["and","a",["()",["or","b","c"]]]]],["not",["()",["or","x",["not","y"]]]]]]]]);
+    assert.deepEqual(lpe.parse('where( 6 and not (3 or (5 and not (4-5))) or not (a and (b or c)) and not (x or not y))'), [
+      'where', ['or',
+        ['and', 6, ['not', ['()', ['or', 3, ['()', ['and', 5, ['not', ['()', ['-', 4, 5]]]]]]]]],
+        ['and', ['not', ['()', ['and', 'a', ['()', ['or', 'b', 'c']]]]], ['not', ['()', ['or', 'x', ['not', 'y']]]]],
+      ],
+    ]);
 
     assert.deepEqual(lpe.parse('where((a and b or c) or (avg(d) < avg(e)) or (e = 20 and parse_kv(locations.src_id)))'),
-    ["where",["or",["()",["and","a",["or","b","c"]]],["or",["()",["<",["avg","d"],["avg","e"]]],["()",["and",["=","e","20"],["parse_kv",[".","locations","src_id"]]]]]]]
+    ["where",["or",["()",["or",["and","a","b"],"c"]],["or",["()",["<",["avg","d"],["avg","e"]]],["()",["and",["=","e","20"],["parse_kv",[".","locations","src_id"]]]]]]]
     );
 
     assert.deepEqual(lpe.parse('where((a && b || c) or (avg(d) < avg(e)) || (e = 20 and parse_kv(locations.src_id)))'),
-    ["where",["or",["()",["and","a",["or","b","c"]]],["or",["()",["<",["avg","d"],["avg","e"]]],["()",["and",["=","e","20"],["parse_kv",[".","locations","src_id"]]]]]]]
+    ["where",["or",["()",["or",["and","a","b"],"c"]],["or",["()",["<",["avg","d"],["avg","e"]]],["()",["and",["=","e","20"],["parse_kv",[".","locations","src_id"]]]]]]]
     );
   });
 
@@ -301,7 +311,7 @@ describe('LPE tests', function() {
       assert.deepStrictEqual(lpe.parse('SUM(Orders[Order ID])', options), ['SUM', ['[]', 'Order ID', 'Orders']]);
     });
 
-    it('parses case-insensitive VAR and RETURN along with multi-line text and doubled quotes', function () {
+    it('parses lowercase var and return along with multi-line text and doubled quotes', function () {
       const source = 'var Count = 2\nreturn Count & " new ""hires""\n2026"';
       const ast = ['let*', ['[', ['[', 'Count', 2]], ['&', 'Count', ['"', ' new "hires"\n2026']]];
       assert.deepStrictEqual(lpe.parse(source, options), ast);

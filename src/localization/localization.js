@@ -56,8 +56,27 @@ export const LOCALE_DOC = {
       hash: 474056849,
     },
 //#endregion &
-
-
+//#region ^
+    "^": {
+      en: `/**
+            * Raises a number to a power.
+            * @usage base ^ exponent
+            * @param base [number] Base
+            * @param exponent [number] Exponent
+            * @example 2 ^ 3 => 8
+            * @category Math Operators | 5
+            */`,
+      ru: `/**
+            * Возводит число в степень.
+            * @usage base ^ exponent
+            * @param base [number] Основание
+            * @param exponent [number] Показатель степени
+            * @example 2 ^ 3 => 8
+            * @category Математические операторы | 5
+            */`,
+      hash: 1166332080,
+    },
+//#endregion ^
 
 
 //#region add

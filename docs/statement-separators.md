@@ -30,17 +30,13 @@ a separator have no useful interpretation — they were getting bundled into a
 
 ## How it works
 
-Two-part fix:
-
-1. **Lexer** (`src/lpel.js:182`) — emit an `LF` token for `\n` instead of
-   discarding it like other whitespace.
-2. **Parser** (`src/lpep.js:202-204`) — `statements()` requires a separator
-   token (`;` or `\n`) between consecutive non-end statements, otherwise raises
-   `LPESyntaxError("Statement separator expected (';' or newline).")`.
-
-The expression parser already skips `LF` tokens at the start of an expression,
-so newlines inside an expression (`a +\nb`) keep working — `\n` only acts as
-a separator between *top-level* statements.
+The lexer emits `LF` only after a possible expression end at the top level.
+The parser drops it before most infix operators and after words used as
+operators. Both `a +\nb` and `a\n+ b` are additions. Use `;` to start a
+separate statement with a unary sign.
+At the start of a line, `#` and `@` act as prefix operators. An opening
+parenthesis immediately after `and` or `or` starts a function call there.
+The parser requires a separator between consecutive top-level statements.
 
 ## Edge cases
 
@@ -50,9 +46,17 @@ a separator between *top-level* statements.
 | `a()\n\nb()` (blank lines) | `["begin", ["a"], ["b"]]` ✓ |
 | `a();\nb()` (mixed `;` and `\n`) | `["begin", ["a"], ["b"]]` ✓ |
 | `a +\nb` (newline inside expression) | `["+", "a", "b"]` ✓ |
+| `a\n- b` (continued subtraction) | `["-", "a", "b"]` ✓ |
+| `a;\n-b` (separate negation) | `["begin", "a", ["-", "b"]]` ✓ |
+| `a\n#1` | `["begin", "a", ["#", 1]]` |
+| `x := In\n#1` | `["begin", [":=", "x", "In"], ["#", 1]]` |
+| `a IN\nb` | `["in", "a", "b"]` |
+| `a\nand(b, c)` | `["begin", "a", ["and", "b", "c"]]` |
+| `a\nAND (b OR c)` | `["and", "a", ["()", ["or", "b", "c"]]]` |
 | empty string / only whitespace | `null` (unchanged) |
 
 ## Tests
 
 `test/test.js` — `describe('statement separators', …)` covers `;`, `\n`,
 mixed forms, leading/trailing whitespace, and the rejection cases.
+`test/test-dax-syntax.js` covers multiline expressions and prefix operators.

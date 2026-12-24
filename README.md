@@ -90,7 +90,11 @@ eval_lpe(`
 `, { price: 120, quantity: 3 }); // 324
 ```
 
-Bindings are evaluated in order, so each variable can use the ones declared before it. `VAR` and `RETURN` are uppercase keywords.
+Bindings are evaluated in order, so each variable can use the ones declared before it.
+
+The keywords `VAR`, `RETURN`, `IN`, `NOT`, `AND`, `OR` and `IS` have three accepted spellings each. For example, `RETURN`, `Return` and `return` are keywords. Other spellings such as `rEtUrN` are ordinary names.
+
+`var`, `Var` and `VAR` are reserved as variable names. Calls like `var(name)` and fields like `obj.var` still work.
 
 ### Work with promises
 
@@ -110,6 +114,8 @@ result.then(value => console.log(value)); // 360
 | Feature | Expression | Result |
 | --- | --- | --- |
 | Arithmetic | `2 + 3 * 4` | `14` |
+| Powers and signs | `-2^2` | `-4` |
+| Fractions and indexing | `.5 * [8, 9].0` | `4` |
 | Logic | `(3 > 2) and not false` | `true` |
 | Array | `[1, 2, 3]` | `[1, 2, 3]` |
 | Object | `{name = "Ada", score = 42}` | `{name: "Ada", score: 42}` |
@@ -121,7 +127,15 @@ result.then(value => console.log(value)); // 360
 
 Separate top-level statements with `;` or a newline. Function arguments accept `,` or `;`. Comments use `//`, `--` or `/* … */`.
 
-When mixing `and` and `or`, use parentheses to make grouping explicit: the parser gives both operators the same precedence.
+`&&` (`and`, `∧`) now binds more tightly than `||` (`or`, `∨`). For example, `false && true || true` evaluates to `true`. To keep the previous grouping, write `false && (true || true)`.
+
+Names are case-sensitive. Only `true` and `false` are boolean literals. A host can supply aliases such as `{True: true, TRUE: true, False: false, FALSE: false}` in the evaluation context.
+
+`NOT x IN {1, 2}` negates the membership test. The shorthand `!x` binds to `x` before comparisons. `NOT(x)` calls a function named `NOT`, while `NOT (x)` negates the expression.
+
+A newline around a binary operator usually continues the expression. At the start of a new line, `#1`, `@x`, `and(...)` and `or(...)` start separate statements. To continue a condition with a parenthesized operand, leave a space as in `AND (x OR y)`.
+
+With `squareBrackets: true`, `[Sales]` references a field and `]]` escapes a closing bracket in its name. The typed string `dt"2026-01-01"` uses the context's `str>DT` converter if present.
 
 <details>
 <summary>How expressions map to ASTs</summary>

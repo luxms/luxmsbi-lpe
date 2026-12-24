@@ -30,7 +30,7 @@ std = statement denotation
 
 
 import { isArray, isHash } from './lib/utils';
-import { tokenize, makeError, LPESyntaxError } from './lpel';
+import { tokenize, makeError, LPESyntaxError, expressionKeyword, CHAIN_OPERATORS } from './lpel';
 
 /**
  *
@@ -95,11 +95,20 @@ const make_parse = function (opt = {}) {
     return m_expr_scope;
   };
 
-  const advance = function (...ids) {
+  // After a comma, NOT may also be a bare argument name. Check for a prefix
+  // parse rule so NOT -x, NOT !x and NOT (x) work in every argument position.
+  const startsOperand = (tokens, index) => {
+    const token = tokens[tokens[index]?.type === 'LF' ? index + 1 : index];
+    return token && (token.type !== 'operator' || m_symbol_table[token.value]?.nud !== original_symbol.nud);
+  };
+
+  const advance = function (expected, context) {
     var a, o, v;
-    if (ids.length > 0 && !ids.some(id => m_token.id === id)) {
-      makeError(m_token, "Got " + m_token.value + " but expected '" + ids.join("' or '") + "'.");
+    if (expected && m_token.id !== expected) {
+      makeError(m_token, "Got " + m_token.value + " but expected '" + expected + "'.");
     }
+    // A word used as an operator continues onto the next line, a name ends the statement.
+    if (m_tokens[m_token_nr]?.type === 'LF' && m_token?.arity === 'operator' && expressionKeyword(m_token.value)) m_token_nr++;
     if (m_token_nr >= m_tokens.length) {
       m_token = m_symbol_table["(end)"];
       return;
@@ -107,37 +116,46 @@ const make_parse = function (opt = {}) {
     let t = m_tokens[m_token_nr];
     m_token_nr++;
     v = t.value;
-    a = t.type;
+    a = t.type === 'member' ? 'name' : t.type;
 
     const next = m_tokens[m_token_nr];
-    if (next?.type === 'string_column' && (a === 'name' || a === 'string_single' && v.length === 2)) {
+    const word = a === 'name' ? expressionKeyword(v) : undefined;
+    const followsOperand = m_token?.arity === 'name' || m_token?.arity === 'literal' || [')', ']', '}'].includes(m_token?.id);
+    // RETURN[x] after a VAR binding starts the result, even after a separator.
+    const table = next?.type === 'string_column' && (a === 'name'
+      ? !word || !followsOperand && context !== 'binding' && t.to === next.from
+      : a === 'string_single' && v.length === 2);
+    if (table) {
       m_token_nr++;
       o = m_symbol_table['(string_literal_column)'];
       t = {...t, to: next.to};
       v = ['[]', next.value, a === 'name' ? v : v[1]];
       a = 'literal';
+    } else if (t.type === 'member') {
+      // Keep the existing x.not(expr) form. Native methods after ~> use the exact name.
+      o = v === 'not' && next?.value === '(' && m_token.id !== '~>' ? m_symbol_table.not : scope.find(v);
     } else if (a === 'name') {
-      const startsVar = v.toUpperCase() === 'VAR' && next?.type === 'name' && ['=', ':='].includes(m_tokens[m_token_nr + 1]?.value);
-      const followsOperand = m_token?.arity === 'name' || m_token?.arity === 'literal' || [')', ']', '}'].includes(m_token?.id);
       if (v === 'true' || v === 'false' || v === 'null') {
         o = m_symbol_table[v];
         a = "literal";
-      } else if (startsVar) {
+      } else if (next?.value === '=' && (context === 'argument' || m_token?.id === '{')) {
+        // A named argument or object key can have the same spelling as a keyword.
+        o = scope.find(v);
+      } else if (word === 'var' && next?.value !== '(') {
         v = 'VAR';
         o = m_symbol_table[v];
-      } else if (v === 'VAR' || v === 'RETURN') {                                                    // DAX-style block keywords
+        a = 'operator';
+      } else if (v === 'RETURN') {
         o = m_symbol_table[v];
-      } else if (m_expr_scope.tp === "logical") {
-        if (v.toLowerCase() === 'in' && followsOperand) v = 'in';
-        if (v === "or" || v === "and" || v === "not" || v === "in" || v === "is") {
-          //a = "operator";
-          o = m_symbol_table[v];
-          if (!o) {
-            makeError(t, "Unknown logical operator.");
-          }
-        } else {
-          o = scope.find(v);
-        }
+      } else if (word === 'not' && startsOperand(m_tokens, m_token_nr) && (v === 'not' || t.to < next.from || !['(', '.'].includes(next.value))) {
+        // NOT(x) names a host function. NOT (x) and NOT x are negations.
+        v = 'not';
+        o = m_symbol_table[v];
+        a = 'operator';
+      } else if (followsOperand && ['and', 'or', 'in', 'is'].includes(word)) {
+        v = word;
+        o = m_symbol_table[v];
+        a = 'operator';
       } else {
         o = scope.find(v);
       }
@@ -171,6 +189,7 @@ const make_parse = function (opt = {}) {
       makeError(t, 'Unexpected token.');
     }
     m_token = Object.create(o);
+    if (o === m_symbol_table.not) m_token.isMethod = t.type === 'member';
     m_token.from = t.from;
     m_token.to = t.to;
     m_token.value = v;
@@ -183,6 +202,8 @@ const make_parse = function (opt = {}) {
     }
     return m_token;
   };
+
+  const advanceArgument = () => advance(undefined, 'argument');
 
   const statement = function () {
     var n = m_token, v;
@@ -262,9 +283,8 @@ const make_parse = function (opt = {}) {
       }
     }
 
-    const multipleArgs = [".", "..", "->", "->>"];
-
-    const args = multipleArgs.includes(left.value) ? [left.second]
+    const isChain = CHAIN_OPERATORS.includes(left.value);
+    const args = isChain ? [left.second]
                 : isArray(left.sexpr) && left.sexpr[0] === "()" && left.sexpr.length === 1 ? []
                 : isArray(left.second) ? left.second // Функция, у которой first - токен имени, а second - аргументы
                 : isHash(left.second) ? [left.first, left.second] // Бинарный оператор
@@ -272,7 +292,7 @@ const make_parse = function (opt = {}) {
                 : isHash(left.first) ? [left.first] // Унарный оператор
                 : [];
 
-    if (multipleArgs.includes(left.value)) {
+    if (isChain) {
       meta.multiplePosition = [meta.keyPosition];
       let tok = left.first;
       while (tok.value === left.value) {
@@ -315,7 +335,7 @@ const make_parse = function (opt = {}) {
     let left = t.nud();
     while (rbp < m_token.lbp) {
       t = m_token;
-      advance();
+      if (t.id === '(') advanceArgument(); else advance();
       addMetaForSexpr(left);
       left = t.led(left);
     }
@@ -399,11 +419,11 @@ const make_parse = function (opt = {}) {
     return s;
   };
 
-  var prefix = function (id, nud) {
+  var prefix = function (id, nud, bp = 70) {
     var s = symbol(id);
     s.nud = nud || function () {
       // scope.reserve(this);
-      var expr = expression(70);
+      var expr = expression(bp);
       this.first = expr;
       this.arity = "unary";
       this.sexpr = [this.sexpr, expr.sexpr];
@@ -483,8 +503,8 @@ const make_parse = function (opt = {}) {
     return this;
   });
 
-  infixr("&&", 30);
-  infixr("∧", 30);
+  infixr("&&", 35);
+  infixr("∧", 35);
   operator_alias("&&", "and");
   operator_alias("∧", "and");
 
@@ -501,18 +521,12 @@ const make_parse = function (opt = {}) {
 
   infixr('⍴', 30);
 
-  /* will be used in logical scope, allow (a or and(b,c,ss)) */
-  infixr("and", 30).nud = function () {
-    return this
-  };
-  /* allow (a and or(b,c,ss)) */
-  infixr("or", 30).nud = function () {
-    return this
-  };
+  infixr("and", 35);
+  infixr("or", 30);
 
   // required for SQL logical scope where a in (1,2,3)
   infixr("in", 40);
-  infixr("is", 30);
+  infixr("is", 40);
 
   // for SQL types: '10'::BIGINT
   infixr("::", 90);
@@ -557,6 +571,7 @@ const make_parse = function (opt = {}) {
 
   infix("*", 60);
   infix("/", 60);
+  infix("^", 65);
 
   infix("(", 80, function (left) {
     let a = [];
@@ -584,7 +599,7 @@ const make_parse = function (opt = {}) {
             value: null,
             arity: "literal"
           });
-          advance();
+          advanceArgument();
         } else if (m_token.id === ')') {
           a.push({
             value: null,
@@ -602,7 +617,7 @@ const make_parse = function (opt = {}) {
           if (!isArgSep(m_token.id)) {
             break;
           }
-          advance();
+          advanceArgument();
         }
       }
       m_expr_scope.pop();
@@ -624,7 +639,7 @@ const make_parse = function (opt = {}) {
     }
   }
 
-  for (const op of [".", "..", "->", "->>"]) {
+  for (const op of CHAIN_OPERATORS) {
     infix(op, 70, function (left) {
       this.first = left;
       // this.second = expression(0);
@@ -680,13 +695,15 @@ const make_parse = function (opt = {}) {
 
   // WARNING HACK FIXME DIMA - добавил чтобы писать order_by(+a)
   // А также замена /table на +table в htSQL
-  prefix("+");
+  prefix("+", undefined, 64);
 
   prefix("!");
 
   // allow func().not(a)   а также f(a is not null)
   let n = prefix("not", function () {                                                               // it is nud function
-    var expr = expression(70);
+    // Word NOT includes comparisons and IN, but stops before AND and OR.
+    const emptyCall = m_token.id === '(' && m_tokens[m_token_nr]?.value === ')';
+    const expr = expression(this.isMethod || emptyCall ? 70 : 35);
     if (isArray(expr.sexpr) && expr.sexpr[0] === '()') {
       this.arity = 'name';
       this.value = 'not';
@@ -732,7 +749,7 @@ const make_parse = function (opt = {}) {
   operator_alias("!", "not");
   operator_alias("¬", "not");
 
-  prefix("-");                                                                                      // trying to optimize, when we have negated -number
+  prefix("-", undefined, 64);
   prefix("#");
   prefix("@");
 
@@ -902,12 +919,13 @@ const make_parse = function (opt = {}) {
       advance();                                                                                     // past = or :=
       const value = expression(0);
       bindings.push(['[', name, value.sexpr]);
-      while (m_token.value === '\n' || m_token.value === ';') advance();                             // skip separators between bindings
+      while (m_token.value === '\n' || m_token.value === ';') advance(undefined, 'binding');
       if (m_token.value === 'VAR') {
         advance();
         continue;
       }
-      if (typeof m_token.value === 'string' && m_token.value.toUpperCase() === 'RETURN') {
+      if (expressionKeyword(m_token.value) === 'return') {
+        m_token.arity = 'operator';
         advance();
         break;
       }
@@ -939,7 +957,7 @@ const make_parse = function (opt = {}) {
         if (m_token.id !== "," && m_token.id !== ";") {
           break;
         }
-        advance(",", ";");
+        advanceArgument();
       }
     }
     this.closurePosition = [m_token.from, m_token.to];
@@ -955,7 +973,18 @@ const make_parse = function (opt = {}) {
     try {
       options = opt;
       m_source = source;
-      m_tokens = tokenize(source, {squareBrackets});
+      // Continue a top-level expression onto a line starting with an infix operator.
+      m_tokens = tokenize(source, {squareBrackets}).filter((token, index, tokens) => {
+        if (token.type !== 'LF') return true;
+        const next = tokens[index + 1];
+        if (next?.type === 'operator') return ['(', '#', '@'].includes(next.value) || !m_symbol_table[next.value]?.lbp;
+        if (next?.type !== 'name') return true;
+        const word = expressionKeyword(next.value);
+        if (!word) return true;
+        const after = tokens[index + 2];
+        if ((word === 'and' || word === 'or') && after?.value === '(' && after.from === next.to) return true;
+        return !m_symbol_table[word]?.lbp || !startsOperand(tokens, index + 2);
+      });
       m_token_nr = 0;
       new_expression_scope("logical");
       advance();
