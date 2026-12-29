@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+### [1.10.1](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/compare/v1.10.0...v1.10.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* distinguish boolean calls from literals and handle invalid lookup keys ([846352e](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/commit/846352e5e7442d0738c6451bb755c2d6b21a0e75))
+
 ## [1.10.0](https://gito.luxms.com/luxmsbi/luxmsbi-lpe/compare/v1.9.0...v1.10.0) (2026-12-24)
 
 
