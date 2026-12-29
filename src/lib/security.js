@@ -39,14 +39,23 @@ export function securityError(message) {
   return error;
 }
 
-export function safeKey(key) {
+function checkedKey(key) {
   // Coercing an object to a key can run code and change between check and use.
-  if (typeof key !== 'string' && typeof key !== 'number') {
-    throw securityError('Property keys must be strings or numbers');
-  }
+  if (typeof key !== 'string' && typeof key !== 'number') return undefined;
   key = String(key);
   if (forbiddenKeys.has(key)) throw securityError(`Forbidden property: ${key}`);
   return key;
+}
+
+export function safeKey(key) {
+  const name = checkedKey(key);
+  if (name === undefined) throw new TypeError('Property keys must be strings or numbers');
+  return name;
+}
+
+// An explicit undefined looks up "undefined". Other invalid keys mean a missing property.
+export function safeReadKey(key = 'undefined') {
+  return checkedKey(key);
 }
 
 function allowNativeMembers(object, names) {
@@ -183,7 +192,7 @@ export function safeApply(fn, args, receiver, specialForm = false) {
   if (fn === Object.values) return safeEntries(args[0]).map(([, value]) => value);
   if (fn === Object.entries) return safeEntries(args[0]);
   if (fn === Object.fromEntries) return safeFromEntries(args[0]);
-  if (fn === Object.hasOwn) return memberDescriptor(args[0], safeKey(args[1])) !== undefined;
+  if (fn === Object.hasOwn) return memberDescriptor(args[0], safeReadKey(args[1])) !== undefined;
   if (fn === JSON.stringify) return safeJSONStringify(...args);
   const positions = callbackArguments.get(fn);
   if (positions) {
@@ -207,7 +216,7 @@ export function safeConstruct(fn, args) {
 
 function memberDescriptor(object, key) {
   checkValue(object);
-  if (object == null) return undefined;
+  if (object == null || key === undefined) return undefined;
   const allowed = staticMembers.get(object);
   if (typeof object === 'function' && !functionDataKeys.has(key) && !allowed?.has(key)) {
     throw securityError('Function internals are not accessible');
@@ -221,7 +230,7 @@ function memberDescriptor(object, key) {
 }
 
 export function safeGet(object, key, fallback) {
-  key = safeKey(key);
+  key = safeReadKey(key);
   const descriptor = memberDescriptor(object, key);
   return descriptor ? safeValue(descriptor.value) : fallback;
 }
@@ -248,6 +257,8 @@ export function safeMethod(object, key) {
 }
 
 export function safeBoundMethod(object, key) {
+  key = safeReadKey(key);
+  if (key === undefined) return undefined;
   const member = safeMethod(object, key);
   return typeof member === 'function' ? (...args) => safeApply(member, args, object) : member;
 }
@@ -290,9 +301,9 @@ export function safeFromEntries(entries) {
 }
 
 export function safeGetIn(object, path) {
-  const keys = path.map(safeKey);
+  const keys = path.map(safeReadKey);
   for (const key of keys) {
-    if (object == null) return undefined;
+    if (object == null || key === undefined) return undefined;
     object = safeGet(object, key);
   }
   return safeValue(object);

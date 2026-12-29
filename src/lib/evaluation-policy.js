@@ -4,6 +4,7 @@ import * as safe from './security';
 const unsafe = Object.freeze({
   ...safe,
   safeKey: key => key,
+  safeReadKey: (key = 'undefined') => key,
   safeFunction: fn => fn,
   safeValue: value => value,
   safeApply: (fn, args, receiver) => Reflect.apply(fn, receiver, args),

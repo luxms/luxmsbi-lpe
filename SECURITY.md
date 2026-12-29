@@ -9,11 +9,16 @@ and callbacks.
 - `get_in()` evaluates its input expressions once and traverses own data
   properties. Retrieved values and path elements are never evaluated again.
 - Array paths, separate path arguments, and quoted context names are supported.
-- Keys must be strings or numbers. Missing properties return `undefined`;
-  `get(object, key, fallback)` preserves an existing `undefined` value.
+- Data lookups accept strings, numbers and `undefined`. An `undefined` key
+  looks up the property named `"undefined"`. Other key types count as a
+  missing property without conversion. A miss returns `undefined` or the
+  fallback passed to `get`. An existing property with value `undefined`
+  does not use the fallback.
 - Inherited data properties are ignored. Accessors, reserved prototype keys,
   and function implementation metadata are unavailable to expressions.
-- Object updates, bindings, and copy operations follow the same restrictions.
+- Writes, deletions, bindings and method calls require string or numeric
+  keys. Invalid key types raise `TypeError`. Reserved names still raise
+  `LPESecurityError`, including in a lookup path after a missing key.
 
 ```js
 const context = {user: {roles: ['reader']}};
@@ -33,8 +38,8 @@ through ordinary callbacks, `apply`, or construction with caller-supplied
 contexts and evaluation options.
 
 The same checks apply to higher-order callbacks, promise results, stream
-values, and own `whenReady` callbacks. Rejected operations raise an error with
-name `LPESecurityError` and code `LPE_SECURITY`.
+values, and own `whenReady` callbacks. Security policy violations raise
+`LPESecurityError` with code `LPE_SECURITY`.
 
 `JSON.stringify` applies the same callback checks to `toJSON` and replacer
 functions. Own `toJSON` methods on application objects and ordinary functions

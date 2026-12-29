@@ -135,7 +135,8 @@ const make_parse = function (opt = {}) {
       // Keep the existing x.not(expr) form. Native methods after ~> use the exact name.
       o = v === 'not' && next?.value === '(' && m_token.id !== '~>' ? m_symbol_table.not : scope.find(v);
     } else if (a === 'name') {
-      if (v === 'true' || v === 'false' || v === 'null') {
+      // DAX hosts may provide true() and false() while bare booleans stay literals.
+      if (v === 'null' || ((v === 'true' || v === 'false') && next?.value !== '(')) {
         o = m_symbol_table[v];
         a = "literal";
       } else if (next?.value === '=' && (context === 'argument' || m_token?.id === '{')) {

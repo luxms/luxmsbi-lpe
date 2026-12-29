@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const {parse, deparse, eval_lpe, makeSF, LPESyntaxError} = require('../dist/lpe');
+const {parse, deparse, eval_lpe, makeSF, LPESyntaxError, $VAR$} = require('../dist/lpe');
 
 const options = {squareBrackets: true, quiet: true};
 
@@ -40,6 +40,33 @@ describe('LPE expressions shared with DAX', () => {
     assert.equal(eval_lpe('NOT(5)', {NOT: x => x + 1}), 6);
     assert.deepStrictEqual(eval_lpe('[true, True, TRUE, tRuE, false, False, FALSE]',
       {True: 1, TRUE: 2, tRuE: 3, False: 4, FALSE: 5}), [true, 1, 2, 3, false, 4, 5]);
+  });
+
+  it('keeps boolean literals distinct from calls resolved by the caller', () => {
+    check('f(true, false, true(), false(), null)', ['f', true, false, ['true'], ['false'], null]);
+    for (const name of ['true', 'false']) {
+      const value = name === 'true';
+      assert.equal(parse(deparse(value)), value);
+      assert.equal(eval_lpe(name, {[name]: 42}), value);
+      assert.equal(eval_lpe(name + '()', {[name]: () => 42}), 42);
+      assert.throws(() => eval_lpe(name + '()'), /is not a function/);
+    }
+  });
+
+  it('supports DAX boolean names and calls through the host resolver', () => {
+    const ctx = {
+      [$VAR$](_ctx, name, _value, options) {
+        if (!options.wantCallable && (name === 'true' || name === 'false')) return undefined;
+        if (name === 'true' || name === 'True' || name === 'TRUE') return options.wantCallable ? () => true : true;
+        if (name === 'false' || name === 'False' || name === 'FALSE') return options.wantCallable ? () => false : false;
+      },
+    };
+    for (const name of ['true', 'True', 'TRUE', 'false', 'False', 'FALSE']) {
+      const value = name.toLowerCase() === 'true';
+      check(name + '()', [name]);
+      assert.equal(eval_lpe(name, ctx, options), value);
+      assert.equal(eval_lpe(name + '()', ctx, options), value);
+    }
   });
 
   it('reserves var for bindings but permits calls, named arguments and members', () => {
@@ -136,7 +163,9 @@ describe('LPE expressions shared with DAX', () => {
     check('obj.Table[id]', ['.', 'obj', ['[]', 'id', 'Table']]);
     check('obj.var\nobj.IN.0', ['begin', ['.', 'obj', 'var'], ['.', 'obj', 'IN', 0]]);
     check('{False=42, True={NOT=1}}', ['vector', ['=', 'False', 42], ['=', 'True', ['vector', ['=', 'NOT', 1]]]]);
+    assert.deepStrictEqual(eval_lpe('{true=false, false=true}'), [false, false]);
     assert.deepStrictEqual(eval_lpe('{true=false, null=null}'), [false, true]);
+    assert.deepStrictEqual(eval_lpe('{(true=false), null=null}'), [false, true]);
     assert.deepStrictEqual(eval_lpe('{in=1, is=2, VAR=3, RETURN=4}'), {in: 1, is: 2, VAR: 3, RETURN: 4});
   });
 

@@ -381,7 +381,7 @@ _context[".-"] = _context["property"] = makeSF((ast, ctx, options) => {
   return unbox(
     [obj, propertyName, value],
     ([obj, propertyName, value]) => {
-      safeKey(propertyName);
+      if (value !== undefined) safeKey(propertyName);
       try {
         return (value !== undefined) ? safeSet(obj, propertyName, value) : safeGet(obj, propertyName);
       } catch (err) {

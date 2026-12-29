@@ -9,7 +9,7 @@ import { markUnsafe } from '../lib/security';
 
 export function createContext(unsafe = false) {
 const makeSF = fn => unsafe ? markUnsafe(makeSpecialForm(fn)) : makeSpecialForm(fn);
-const { safeApply, safeConstruct, safeDelete, safeEntries, safeFromEntries, safeFunction, safeGet, safeGetIn, safeKey, safeSet } = evaluationPolicy({unsafe});
+const { safeApply, safeConstruct, safeDelete, safeEntries, safeFromEntries, safeFunction, safeGet, safeGetIn, safeKey, safeReadKey, safeSet } = evaluationPolicy({unsafe});
 /** @type {ContextFunctionsObject} */
 const _context = {};
 
@@ -1200,7 +1200,7 @@ _context["pluck"] = (c, k) => {
    * @category Работа с массивами | 95
    */
   // for each array element, get property value, present result as array.
-  safeKey(k);
+  safeReadKey(k);
   return isArray(c) ? c.map(el => safeGet(el, k)) : [];
 };
 
@@ -1263,8 +1263,8 @@ _context["contains?"] = _context["containsKey"] = (a, b) => {
    * @example contains({a = 1}, "a") => true
    * @category Работа с хэш-таблицами | 1
    */
-  safeKey(b);
-  return Object.hasOwn(a, b);
+  const key = safeReadKey(b);
+  return key !== undefined && Object.hasOwn(a, key);
 };
 
 

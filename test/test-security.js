@@ -90,12 +90,13 @@ describe('LPE execution boundary', function () {
     assert.strictEqual(called, false);
   });
 
-  it('rejects coercible property keys without calling their conversion hook', function () {
+  it('never calls conversion hooks on invalid property keys', function () {
     let conversions = 0;
     const key = {toString() { conversions++; return 'constructor'; }};
-    for (const form of ['get_in(obj, key)', 'get(obj, key)', 'obj ~> (key)', 'set(obj, key, 1)']) {
-      assert.throws(() => evaluate(form, {obj: {}, key}), denied);
+    for (const form of ['get_in(obj, key)', 'get(obj, key)', 'obj ~> (key)']) {
+      assert.strictEqual(evaluate(form, {obj: {}, key}), undefined);
     }
+    assert.throws(() => evaluate('set(obj, key, 1)', {obj: {}, key}), TypeError);
     assert.strictEqual(conversions, 0);
   });
 
@@ -125,7 +126,7 @@ describe('LPE execution boundary', function () {
     assert.strictEqual(evaluate('get_in(items, 1)', context), 42);
     assert.strictEqual(evaluate('get_in(text, 0)', context), 'o');
     assert.strictEqual(calls, 0);
-    assert.throws(() => lpe.eval_lisp(['get_in', 'items', ['$AST$', [['probe']]]], context), denied);
+    assert.strictEqual(lpe.eval_lisp(['get_in', 'items', ['$AST$', [['probe']]]], context), undefined);
     assert.strictEqual(calls, 0);
   });
 
